@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { EmbeddingsService } from '../src/typegraph/embeddings.service.js';
+import { config } from '../src/config.js';
+const endpoint = 'http://127.0.0.1:11434';
+config.approvedLocalModelEndpoints = [...new Set([...config.approvedLocalModelEndpoints, endpoint])];
+function embeddings() { const service = new EmbeddingsService(); service.setRuntime({ OLLAMA_BASE_URL: endpoint, EMBEDDING_MODEL: 'test-embed', EMBEDDING_DIMENSIONS: '768' }); return service; }
 
 test('Ollama embedder batches requests and returns vectors in order', async () => {
   const originalFetch = globalThis.fetch;
@@ -17,7 +21,7 @@ test('Ollama embedder batches requests and returns vectors in order', async () =
   };
   try {
     const texts = Array.from({ length: 33 }, (_, index) => `text ${index}`);
-    const vectors = await new EmbeddingsService().embed({ texts, inputType: 'document' });
+    const vectors = await embeddings().embed({ texts, inputType: 'document' });
     assert.deepEqual(requestSizes, [32, 1]);
     assert.equal(vectors.length, 33);
     assert.equal(vectors[32]?.[0], 0);
@@ -39,9 +43,9 @@ test('Ollama embedding progress reports only successfully completed batches', as
   };
   try {
     const progress: Array<{ done: number; total: number }> = [];
-    const embeddings = new EmbeddingsService();
-    await embeddings.measure(
-      () => embeddings.embed({ texts: Array.from({ length: 65 }, (_, index) => `text ${index}`) }),
+    const embedder = embeddings();
+    await embedder.measure(
+      () => embedder.embed({ texts: Array.from({ length: 65 }, (_, index) => `text ${index}`) }),
       undefined,
       (event) => progress.push(event),
     );
@@ -65,7 +69,7 @@ test('Ollama embedder rejects dimension mismatches', async () => {
     });
   try {
     await assert.rejects(
-      new EmbeddingsService().embed({ texts: ['text'] }),
+      embeddings().embed({ texts: ['text'] }),
       /LOCAL_EMBEDDING_INVALID_DIMENSIONS/,
     );
   } finally {
@@ -80,7 +84,7 @@ test('Ollama embedder reports provider unavailability clearly', async () => {
   };
   try {
     await assert.rejects(
-      new EmbeddingsService().embed({ texts: ['text'] }),
+      embeddings().embed({ texts: ['text'] }),
       /LOCAL_EMBEDDING_PROVIDER_UNAVAILABLE/,
     );
   } finally {
@@ -99,10 +103,10 @@ test('request-scoped embedding measurements stay isolated under concurrency', as
     });
   };
   try {
-    const embeddings = new EmbeddingsService();
+    const embedder = embeddings();
     const [slow, fast] = await Promise.all([
-      embeddings.measure(() => embeddings.embed({ texts: ['slow request'] })),
-      embeddings.measure(() => embeddings.embed({ texts: ['fast request'] })),
+      embedder.measure(() => embedder.embed({ texts: ['slow request'] })),
+      embedder.measure(() => embedder.embed({ texts: ['fast request'] })),
     ]);
     assert.ok(
       slow.embeddingMs > fast.embeddingMs + 40,

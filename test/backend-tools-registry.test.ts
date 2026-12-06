@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools, retryTransientCustomGet } from '../src/agent/tools/backend-tools.js';
+import { validateSemanticDatabaseTarget } from '../src/agent/semantic/semantic-analytics.service.js';
 import { CustomToolError } from '../src/agent/tools/custom-http-tool.js';
 import { createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
@@ -129,6 +130,57 @@ test('custom JSON Schema rejects missing required arguments before HTTP executio
   );
   assert.deepEqual(result, { status: 'invalid', missingFields: ['year', 'month'] });
   assert.equal(executionCount, 0);
+});
+
+test('isolated semantic capability exposes only the generic semantic tools', async () => {
+  const semanticAnalytics = {
+    discover: async () => ({ domains: [] }),
+    query: async (query: unknown) => ({ query, data: [], classification: 'AGGREGATE' }),
+    explain: async () => ({ status: 'unsupported' }),
+  };
+  const registry = createAgentToolRegistry({
+    typegraph: {} as any,
+    semanticAnalytics: semanticAnalytics as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
+  });
+  const catalog = await registry.catalog(principal);
+  assert.deepEqual(catalog.map(({ id }) => id), ['semantic_discover', 'semantic_query', 'semantic_explain']);
+  assert.ok(catalog.every(({ version, source }) => version === 1 && source === 'semantic'));
+  const result = await registry.execute(
+    { id: 'semantic_query', args: { query: { measures: ['DailyReports.adamGun'] } } },
+    {
+      principal,
+      signal: AbortSignal.timeout(1000),
+      requestId: 'semantic-eval-test',
+      maxContextChars: 1000,
+      catalog,
+      audit: async () => undefined,
+      restore: (value) => value,
+    },
+  );
+  assert.equal(result.status, 'executed');
+  assert.equal((result.result as any).classification, 'AGGREGATE');
+  await assert.rejects(registry.execute(
+    { id: 'semantic_query', args: { query: { measures: ['DailyReports.adamGun'] } } },
+    {
+      principal,
+      signal: AbortSignal.timeout(1000),
+      requestId: 'semantic-no-audit-test',
+      maxContextChars: 1000,
+      catalog,
+      restore: (value) => value,
+    },
+  ), /REGISTERED_TOOL_UNAUTHORIZED/);
+});
+
+test('semantic database target requires a configured PostgreSQL host and database', () => {
+  assert.equal(
+    validateSemanticDatabaseTarget('postgres://reader:secret@localhost/atomic_ai_test?schema=public').searchParams.has('schema'),
+    false,
+  );
+  assert.throws(() => validateSemanticDatabaseTarget('not a URL'), /SEMANTIC_DATABASE_URL_INVALID/);
+  assert.throws(() => validateSemanticDatabaseTarget('https://localhost/atomic_ai_test'), /SEMANTIC_DATABASE_URL_MUST_USE_POSTGRES/);
+  assert.throws(() => validateSemanticDatabaseTarget('postgres://reader:secret@other/atomic_ai_test'), /SEMANTIC_DATABASE_TARGET_NOT_ALLOWLISTED/);
 });
 
 test('custom GET retries only temporary upstream failures with a bounded attempt count', async () => {

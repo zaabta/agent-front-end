@@ -169,7 +169,10 @@ test('invalid structured Router response maps to INVALID_MODEL_OUTPUT', async ()
       assert.equal(safeAgentFailure(error)?.code, 'INVALID_MODEL_OUTPUT');
       return true;
     });
-    assert.equal(JSON.parse(messages[0]!).phase, 'response-validation');
+    const diagnostic = JSON.parse(messages.find((message) => message.includes('langgraph_structured_output_invalid'))!);
+    assert.equal(diagnostic.node, 'router');
+    assert.equal(diagnostic.expectedSchema, 'routeSchema');
+    assert.equal(diagnostic.failure, 'validation_error');
   });
 });
 

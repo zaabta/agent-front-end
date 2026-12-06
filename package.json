@@ -50,6 +50,8 @@
     "diagnose:footing-e2e": "node --import tsx scripts/diagnose-footing-e2e.ts"
   },
   "dependencies": {
+    "@cubejs-backend/postgres-driver": "1.8.37",
+    "@cubejs-backend/server-core": "1.8.37",
     "@ictas/storage-sdk": "^0.1.1",
     "@langchain/core": "^1.5.1",
     "@langchain/langgraph": "^1.7.5",
@@ -118,8 +120,10 @@
   },
   "engines": {
     "node": ">=22.18.0"
-    "typescript": "^7.0.2",
-    "vite": "^8.3.5",
-    "vitest": "^5.0.5"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@cubejs-backend/native"
+    ]
   }
 }

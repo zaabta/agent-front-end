@@ -316,8 +316,10 @@ describe("SitePilot backend API contract", () => {
       data: [bucket],
     };
     const roleConfigurations = {
+      router: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
       planner: { provider: "ollama", modelId: "qwen3:8b", source: "role" },
       answer: { provider: "google", modelId: "gemini-test", source: "shared" },
+      rag: { provider: "openai", modelId: "gpt-4.1-mini", source: "role" },
     };
     http.defaults.adapter = async (config) => {
       const method = String(config.method);
@@ -325,7 +327,7 @@ describe("SitePilot backend API contract", () => {
       requests.push({ method, url, body: config.data });
       const data = url.endsWith("/role-configurations")
         ? roleConfigurations
-        : url.endsWith("/role-configurations/planner")
+        : url.endsWith("/role-configurations/planner") || url.endsWith("/role-configurations/rag")
           ? roleConfigurations
           : url.endsWith("/providers")
         ? [
@@ -385,6 +387,9 @@ describe("SitePilot backend API contract", () => {
     await expect(
       api.setLlmRoleConfiguration("planner", "ollama", "qwen3:8b"),
     ).resolves.toEqual(roleConfigurations);
+    await expect(
+      api.setLlmRoleConfiguration("rag", "openai", "gpt-4.1-mini"),
+    ).resolves.toEqual(roleConfigurations);
     await expect(api.llmUsageSummary(now, now)).resolves.toMatchObject({
       timezone: "Europe/Istanbul",
       data: [bucket],
@@ -409,6 +414,7 @@ describe("SitePilot backend API contract", () => {
       "put /api/llm/active-model",
       "get /api/llm/role-configurations",
       "put /api/llm/role-configurations/planner",
+      "put /api/llm/role-configurations/rag",
       "get /api/llm/usage/summary",
       "get /api/llm/usage/daily",
       "get /api/llm/usage/by-model",

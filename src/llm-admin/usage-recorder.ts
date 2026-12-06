@@ -10,6 +10,7 @@ export interface UsageContext {
   logicalRequestId: string;
   runtime: RuntimeModelSnapshot;
   prisma?: PrismaService;
+  privacyInvoke?: (model: any, input: unknown, options: unknown, snapshot: RuntimeModelSnapshot) => Promise<unknown>;
 }
 const usageContext = new AsyncLocalStorage<UsageContext>();
 export function runWithUsageContext<T>(context: UsageContext, operation: () => Promise<T>): Promise<T> {

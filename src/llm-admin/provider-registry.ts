@@ -1,4 +1,3 @@
-import { config } from '../config.js';
 import { LLM_PROVIDER } from './llm-admin.constants.js';
 
 export const supportsOpenAITools = (id: string) => /^(gpt-(?:4o|4\.1|5(?:\.\d+)?|6(?:\.\d+)?)(?:-|$)|o[34](?:-|$))/i.test(id);
@@ -30,14 +29,10 @@ export const PROVIDER_DESCRIPTORS = {
     settingsOrder: 4,
     credentialEnv: undefined,
     apiKeyFallback: 'local-ollama',
-    endpoint: () => `${config.ollamaUrl.replace(/\/+$/, '')}/v1`,
+    endpoint: () => undefined,
     streamUsage: true,
     supportsThinkOption: true,
-    probeModel: async (modelId) => {
-      const response = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/tags`, { redirect: 'error', signal: AbortSignal.timeout(8000) });
-      const available = response.ok && (((await response.json()) as any).models ?? []).some((model: any) => model.name === modelId);
-      return { available, detail: available ? 'installed' : 'not-installed' };
-    },
+    probeModel: async () => ({ available: false, detail: 'runtime-endpoint-required' }),
   },
   [LLM_PROVIDER.GOOGLE]: {
     category: 'cloud',

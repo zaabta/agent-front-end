@@ -16,6 +16,7 @@ const { apiMocks, authState } = vi.hoisted(() => ({
     llmModels: vi.fn(),
     llmRoleConfigurations: vi.fn(),
     llmRuntimeSettings: vi.fn(),
+    llmOcrModels: vi.fn(),
     updateLlmRuntimeSettings: vi.fn(),
     llmUsageSummary: vi.fn(),
     llmUsageDaily: vi.fn(),
@@ -29,6 +30,7 @@ const { apiMocks, authState } = vi.hoisted(() => ({
     saveLlmCredential: vi.fn(),
     revokeLlmCredential: vi.fn(),
     testLlmProvider: vi.fn(),
+    testAgent: vi.fn(),
   },
   authState: { value: null as unknown },
 }));
@@ -69,15 +71,18 @@ const model = {
   available: true,
   local: true,
   validationStatus: "available",
+  capabilities: { completion: true, embedding: false },
 };
 const extractionSettings = {
   settings: {
     DOCUMENT_OCR_ENABLED: "true",
     DOCUMENT_OCR_PROVIDER: "ollama",
     DOCUMENT_OCR_MODEL: "glm-ocr:latest",
-    DOCUMENT_OCR_TIMEOUT_MS: "300000",
+    DOCUMENT_OCR_TIMEOUT_MS: "120000",
     DOCUMENT_OCR_CONCURRENCY: "1",
-    DOCUMENT_OCR_MAX_OUTPUT_TOKENS: "6000",
+    DOCUMENT_OCR_MAX_OUTPUT_TOKENS: "2048",
+    DOCUMENT_OCR_CONTEXT_WINDOW: "8192",
+    DOCUMENT_OCR_TEMPERATURE: "0",
     DOCUMENT_PDF_RENDER_DPI: "300",
     DOCUMENT_PDF_NATIVE_MIN_CHARS: "80",
     DOCUMENT_PDF_NATIVE_MIN_COVERAGE: "0.16",
@@ -86,8 +91,10 @@ const extractionSettings = {
   secrets: {},
 };
 let roleSelection = {
+  router: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
   planner: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
   answer: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
+  rag: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
 };
 const baseAuth = (role: string) => ({
   session: { identity: { role, tenantId: "tenant-1", userId: "user-1" } },
@@ -117,11 +124,14 @@ beforeEach(() => {
   ]);
   apiMocks.llmModels.mockResolvedValue([model]);
   roleSelection = {
+    router: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
     planner: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
     answer: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
+    rag: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
   };
   apiMocks.llmRoleConfigurations.mockImplementation(async () => roleSelection);
   apiMocks.llmRuntimeSettings.mockResolvedValue(extractionSettings);
+  apiMocks.llmOcrModels.mockResolvedValue(["glm-ocr:latest", "vision-doc:4b"]);
   apiMocks.updateLlmRuntimeSettings.mockResolvedValue(extractionSettings);
   apiMocks.llmUsageSummary.mockResolvedValue(usage);
   apiMocks.llmUsageDaily.mockResolvedValue({
@@ -153,7 +163,7 @@ beforeEach(() => {
     validationStatus: "available",
   });
   apiMocks.setLlmRoleConfiguration.mockImplementation(
-    async (role: "planner" | "answer", provider: string, modelId: string) => {
+    async (role: "router" | "planner" | "answer" | "rag", provider: string, modelId: string) => {
       roleSelection = {
         ...roleSelection,
         [role]: { provider, modelId, source: "role" },
@@ -178,10 +188,18 @@ beforeEach(() => {
     authenticated: true,
     statusCode: 200,
   });
+  apiMocks.testAgent.mockResolvedValue({ answer: "200000", toolsCalled: ["semantic_discover", "semantic_query"], timing: { totalMs: 15 }, sources: [], evidenceReferences: [], citationValidation: "no-evidence", conversationId: "test-session" });
 });
 afterEach(() => cleanup());
 
 describe("LLM settings", () => {
+  it("runs an isolated semantic-only capability test", async () => {
+    renderFeature();
+    fireEvent.change(await screen.findByLabelText("Test question"), { target: { value: "Toplam kaç günlük raporumuz var?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run test" }));
+    expect(await screen.findByText("200000")).toBeInTheDocument();
+    await waitFor(() => expect(apiMocks.testAgent).toHaveBeenCalledWith("Toplam kaç günlük raporumuz var?", { semanticAnalytics: true, rag: false, mcp: false, customTools: false }));
+  });
   it("shows backend models and usage values while keeping provider secrets out of the UI", async () => {
     apiMocks.llmProviders.mockResolvedValue([
       { id: "ollama", configured: true, baseUrl: "http://127.0.0.1:11434" },
@@ -199,12 +217,15 @@ describe("LLM settings", () => {
       expect.anything(),
     );
     expect(screen.getByText("2026-11-14")).toBeInTheDocument();
-    expect(screen.getByText("Planning / Routing / Thinking")).toBeInTheDocument();
+    expect(screen.getByText("Planning")).toBeInTheDocument();
     expect(screen.getByText("Answer Generation")).toBeInTheDocument();
-    expect(screen.getAllByText("Local")).toHaveLength(2);
+    expect(screen.getAllByText("Local")).toHaveLength(4);
     expect(
       document.querySelectorAll('.llm-role-current [aria-label="Qwen logo"]'),
-    ).toHaveLength(2);
+    ).toHaveLength(4);
+    expect(screen.getByRole("combobox", { name: "RAG provider" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "RAG model" })).toBeInTheDocument();
+    expect(screen.queryByText("RAG model", { selector: ".ocr-setting-field span" })).not.toBeInTheDocument();
     expect(screen.queryByText("Local AI")).not.toBeInTheDocument();
     expect(screen.queryByText("Cloud AI")).not.toBeInTheDocument();
     expect(screen.queryByText("Provider connections")).not.toBeInTheDocument();
@@ -214,12 +235,12 @@ describe("LLM settings", () => {
     expect(screen.queryByText("22 models")).not.toBeInTheDocument();
     fireEvent.click(
       screen.getByRole("combobox", {
-        name: "Planning / Routing / Thinking provider",
+        name: "Planning provider",
       }),
     );
     const providerOptions = within(
       screen.getByRole("listbox", {
-        name: "Planning / Routing / Thinking provider",
+        name: "Planning provider",
       }),
     );
     expect(
@@ -243,17 +264,17 @@ describe("LLM settings", () => {
     ).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole("combobox", {
-        name: "Planning / Routing / Thinking provider",
+        name: "Planning provider",
       }),
     );
     fireEvent.click(
       screen.getByRole("combobox", {
-        name: "Planning / Routing / Thinking model",
+        name: "Planning model",
       }),
     );
     const qwenOption = within(
       screen.getByRole("listbox", {
-        name: "Planning / Routing / Thinking model",
+        name: "Planning model",
       }),
     ).getByRole("option", { name: /qwen3:8b/ });
     expect(qwenOption.querySelector(".llm-icon-select-current")).toBeInTheDocument();
@@ -274,23 +295,47 @@ describe("LLM settings", () => {
     ]);
     renderFeature();
     await screen.findByRole("combobox", {
-      name: "Planning / Routing / Thinking provider",
+      name: "Planning provider",
     });
-    chooseMenuOption("Planning / Routing / Thinking provider", /OpenRouter/);
+    chooseMenuOption("Planning provider", /OpenRouter/);
     fireEvent.click(
       screen.getByRole("combobox", {
-        name: "Planning / Routing / Thinking model",
+        name: "Planning model",
       }),
     );
     expect(
       within(
         screen.getByRole("listbox", {
-          name: "Planning / Routing / Thinking model",
+          name: "Planning model",
         }),
       )
         .getByRole("option", { name: /Liquid LFM 2/ })
         .querySelector('[aria-label="Liquid logo"]'),
     ).toBeInTheDocument();
+  });
+
+  it("saves a cloud RAG model from the role selector", async () => {
+    const cloudModel = {
+      ...model,
+      id: "model-openai-rag",
+      provider: "openai",
+      modelId: "gpt-4.1-mini",
+      displayName: "gpt-4.1-mini",
+      compatible: false,
+      capabilities: { embedding: false },
+      local: false,
+    };
+    apiMocks.llmProviders.mockResolvedValue([
+      { id: "ollama", configured: true },
+      { id: "openai", configured: true },
+    ]);
+    apiMocks.llmModels.mockResolvedValue([model, cloudModel]);
+    renderFeature();
+    const rag = (await screen.findByRole("heading", { name: "RAG" })).closest("section")!;
+    chooseMenuOption("RAG provider", /OpenAI GPT/);
+    chooseMenuOption("RAG model", /gpt-4\.1-mini/);
+    fireEvent.click(within(rag).getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(apiMocks.setLlmRoleConfiguration).toHaveBeenCalledWith("rag", "openai", "gpt-4.1-mini"));
   });
 
   it("syncs provider models and refreshes provider status and both role choices", async () => {
@@ -320,7 +365,7 @@ describe("LLM settings", () => {
     });
     renderFeature();
     await screen.findByRole("combobox", {
-      name: "Planning / Routing / Thinking model",
+      name: "Planning model",
     });
     fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
@@ -330,7 +375,8 @@ describe("LLM settings", () => {
     expect(apiMocks.llmModels).toHaveBeenCalledTimes(2);
     expect(apiMocks.llmProviders).toHaveBeenCalledTimes(2);
     for (const role of [
-      "Planning / Routing / Thinking",
+      "Router",
+      "Planning",
       "Answer Generation",
     ]) {
       fireEvent.click(screen.getByRole("combobox", { name: `${role} model` }));
@@ -356,7 +402,7 @@ describe("LLM settings", () => {
     renderFeature();
     expect(
       await screen.findByRole("combobox", {
-        name: "Planning / Routing / Thinking provider",
+        name: "Planning provider",
       }),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Yesterday" }));
@@ -430,12 +476,13 @@ describe("LLM settings", () => {
     apiMocks.llmModels.mockResolvedValue([model, openai]);
     renderFeature();
     const selector = await screen.findByRole("combobox", {
-      name: "Planning / Routing / Thinking provider",
+      name: "Planning provider",
     });
     expect(selector).toBeEnabled();
-    chooseMenuOption("Planning / Routing / Thinking provider", /OpenAI GPT/);
+    chooseMenuOption("Planning provider", /OpenAI GPT/);
+    const plannerCard = screen.getByRole("heading", { name: "Planning" }).closest<HTMLElement>(".llm-role-config-card");
     fireEvent.click(
-      screen.getAllByRole("button", { name: "Save configuration" })[0],
+      within(plannerCard!).getByRole("button", { name: "Save configuration" }),
     );
     await waitFor(() =>
       expect(apiMocks.setLlmRoleConfiguration).toHaveBeenCalledWith(
@@ -499,13 +546,14 @@ describe("LLM settings", () => {
     apiMocks.llmModels.mockResolvedValue([model, gemini]);
     renderFeature();
     await screen.findByRole("combobox", {
-      name: "Planning / Routing / Thinking provider",
+      name: "Planning provider",
     });
-    chooseMenuOption("Planning / Routing / Thinking provider", /Google Gemini/);
-    chooseMenuOption("Planning / Routing / Thinking model", /Gemini test/);
+    chooseMenuOption("Planning provider", /Google Gemini/);
+    chooseMenuOption("Planning model", /Gemini test/);
     const historicalCalls = apiMocks.llmUsageSummary.mock.calls.length;
+    const plannerCard = screen.getByRole("heading", { name: "Planning" }).closest<HTMLElement>(".llm-role-config-card");
     fireEvent.click(
-      screen.getAllByRole("button", { name: "Save configuration" })[0],
+      within(plannerCard!).getByRole("button", { name: "Save configuration" }),
     );
     await waitFor(() =>
       expect(apiMocks.setLlmRoleConfiguration).toHaveBeenCalledWith(
@@ -515,7 +563,7 @@ describe("LLM settings", () => {
       ),
     );
     expect(await screen.findByText("Configuration saved and refreshed.")).toBeInTheDocument();
-    expect(screen.getAllByText("role").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Global").length).toBeGreaterThan(0);
     expect(screen.getByText("Answer Generation")).toBeInTheDocument();
     expect(screen.getAllByText("Local").length).toBeGreaterThan(0);
     expect(apiMocks.llmRoleConfigurations).toHaveBeenCalledTimes(2);
@@ -537,7 +585,7 @@ describe("LLM settings", () => {
   it("does not render provider credential controls", async () => {
     renderFeature();
     await screen.findByRole("combobox", {
-      name: "Planning / Routing / Thinking provider",
+      name: "Planning provider",
     });
     expect(screen.queryByLabelText(/API key for/)).not.toBeInTheDocument();
     expect(screen.queryByText("Provider connections")).not.toBeInTheDocument();
@@ -548,6 +596,17 @@ describe("LLM settings", () => {
     expect(await screen.findByText("Document text extraction (OCR)")).toBeInTheDocument();
     expect(screen.getByText(/Ollama · local endpoint only/)).toBeInTheDocument();
     expect(screen.getByLabelText("OCR model")).toHaveValue("glm-ocr:latest");
+    expect(screen.getByRole("option", { name: "vision-doc:4b" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh installed models" }));
+    await waitFor(() => expect(apiMocks.llmOcrModels).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByText("Advanced extraction settings"));
+    expect(screen.getByLabelText("OCR concurrency")).toBeInTheDocument();
+    expect(screen.getByLabelText("Context window (tokens)")).toHaveValue(8192);
+    expect(screen.getByLabelText("Output token limit")).toHaveValue(2048);
+    expect(screen.getByLabelText("Temperature")).toHaveValue(0);
+    expect(screen.getAllByLabelText("Request timeout (ms)")[0]).toHaveValue(120000);
+    fireEvent.change(screen.getByLabelText("OCR model"), { target: { value: "vision-doc:4b" } });
+    await waitFor(() => expect(apiMocks.updateLlmRuntimeSettings).toHaveBeenCalledWith({ DOCUMENT_OCR_MODEL: "vision-doc:4b" }));
     fireEvent.change(screen.getByLabelText("OCR enabled"), {
       target: { value: "false" },
     });
@@ -556,5 +615,13 @@ describe("LLM settings", () => {
         DOCUMENT_OCR_ENABLED: "false",
       }),
     );
+  });
+
+  it("shows the empty state when Ollama has no OCR-compatible models", async () => {
+    apiMocks.llmOcrModels.mockResolvedValueOnce([]);
+    renderFeature();
+    expect(await screen.findByText("No OCR-compatible models installed", { selector: "small" })).toBeInTheDocument();
+    expect(screen.getByLabelText("OCR model")).toBeDisabled();
+    expect(screen.queryByRole("option", { name: "glm-ocr:latest" })).not.toBeInTheDocument();
   });
 });

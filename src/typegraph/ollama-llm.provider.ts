@@ -1,19 +1,11 @@
 import type { LLMGenerateOptions, LLMProvider } from '@typegraph-ai/sdk';
 import { z } from 'zod';
-import { config } from '../config.js';
 import { currentUsageContext, persistUsage } from '../llm-admin/usage-recorder.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
-import { requireTrustedProviderEndpoint } from '../privacy/privacy-policies.js';
+import { resolveRuntimeRagModel } from '../llm-admin/runtime-model.js';
+import { createLangGraphModel } from '../agent/graph/model-factory.js';
 
-interface OllamaChatResponse {
-  model?: string;
-  message?: { content?: string };
-  error?: string;
-  prompt_eval_count?: number;
-  eval_count?: number;
-}
-
-/** Local-only TypeGraph extraction provider. It never calls OpenRouter or a hosted service. */
+/** Uses the saved RAG provider and passes prompts through the active privacy gateway. */
 export class OllamaTypegraphLlmProvider implements LLMProvider {
   private prisma?: PrismaService;
   setUsagePersistence(prisma: PrismaService) {
@@ -58,33 +50,35 @@ export class OllamaTypegraphLlmProvider implements LLMProvider {
     const started = performance.now();
     const invocationId = crypto.randomUUID();
     let status: 'success' | 'failed' = 'success';
-    let payload: OllamaChatResponse | undefined;
+    let payload: { message?: { content?: string }; model?: string; prompt_eval_count?: number; eval_count?: number } | undefined;
     let failure: unknown;
+    let selectedModel = '';
     const messages = [
       ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
       { role: 'user', content: prompt },
     ];
     const schema = options?.schema as z.ZodType | undefined;
-    const format = json && schema?.safeParse ? z.toJSONSchema(schema) : json ? 'json' : undefined;
+    let runtime = currentUsageContext()?.runtime;
     try {
-      requireTrustedProviderEndpoint('ollama', config.ollamaUrl);
-      const response = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/chat`, {
-        method: 'POST',
-        redirect: 'error',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: config.model,
-          messages,
-          stream: false,
-          think: config.ollamaThink,
-          ...(format ? { format } : {}),
-          options: { num_predict: Math.min(options?.maxOutputTokens ?? 512, 512), temperature: 0 },
-        }),
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!response.ok) throw new Error(`OLLAMA_TYPEGRAPH_LLM_UNAVAILABLE: ${response.status}`);
-      payload = (await response.json()) as OllamaChatResponse;
-      if (payload.error) throw new Error(`OLLAMA_TYPEGRAPH_LLM_ERROR: ${payload.error.slice(0, 200)}`);
+      if (!this.prisma) throw new Error('RAG_RUNTIME_SETTINGS_UNAVAILABLE');
+      runtime ??= await resolveRuntimeRagModel(this.prisma);
+      selectedModel = runtime.model;
+      const model = createLangGraphModel({ ...runtime, maxOutputTokens: Math.min(options?.maxOutputTokens ?? 512, 512), temperature: 0 });
+      const runnable = json && schema?.safeParse ? model.withStructuredOutput(schema, { method: 'jsonMode', includeRaw: true }) : model;
+      const context = currentUsageContext();
+      if (!context?.privacyInvoke && runtime.provider !== 'ollama') throw new Error('RAG_PRIVACY_CONTEXT_REQUIRED');
+      const result: any = context?.privacyInvoke
+        ? await context.privacyInvoke(runnable, messages, { signal: AbortSignal.timeout(120000) }, runtime)
+        : await runnable.invoke(messages, { signal: AbortSignal.timeout(120000) });
+      const raw = result?.raw ?? result;
+      const content = typeof raw === 'string' ? raw : typeof raw?.content === 'string' ? raw.content : json ? JSON.stringify(result?.parsed ?? result) : undefined;
+      if (typeof content !== 'string') throw new Error('OLLAMA_TYPEGRAPH_LLM_EMPTY_RESPONSE');
+      payload = {
+        model: raw?.response_metadata?.model_name,
+        message: { content },
+        prompt_eval_count: raw?.usage_metadata?.input_tokens,
+        eval_count: raw?.usage_metadata?.output_tokens,
+      };
       return payload;
     } catch (error) {
       status = 'failed';
@@ -99,7 +93,7 @@ export class OllamaTypegraphLlmProvider implements LLMProvider {
           this.prisma,
           {
             ...context,
-            runtime: { provider: 'ollama', model: config.model, ollamaThink: config.ollamaThink },
+          runtime: runtime ?? { provider: 'ollama', model: selectedModel, ollamaThink: false },
           },
           {
             invocationId,

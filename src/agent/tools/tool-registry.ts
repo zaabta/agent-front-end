@@ -3,11 +3,10 @@ import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
 import type { TypegraphService } from '../../typegraph/typegraph.service.js';
 import type { BackendTools } from './backend-tools.js';
+import type { SemanticAnalyticsService } from '../semantic/semantic-analytics.service.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
 import { mergeRetrievalEvidence } from '../graph/retrieval-policy.js';
 import { jsonSchema, stripSecurityAnnotations } from './custom-http-tool.js';
-import { config } from '../../config.js';
-import { resolveProviderTrust } from '../../privacy/privacy-policies.js';
 
 export const rowFilterSchema = z.object({
   columnName: z.string().min(1).max(250),
@@ -41,6 +40,28 @@ export const builtinToolSchemas = {
     filters: z.array(rowFilterSchema).min(1).max(8),
     limit: z.number().int().min(1).max(25).optional(),
   }),
+  semantic_discover: z.object({ domain: z.enum(['DailyReports', 'FmMonthlyRecords', 'DevamsizRuns', 'DevamsizDeliveryGroups', 'DevamsizRecipientGroups', 'absence']).optional() }),
+  semantic_query: z.object({
+    query: z.object({
+      measures: z.array(z.string().min(1).max(120)).max(12).optional(),
+      dimensions: z.array(z.string().min(1).max(120)).max(12).optional(),
+      segments: z.array(z.string().min(1).max(120)).max(12).optional(),
+      filters: z.array(z.object({
+        member: z.string().min(1).max(120),
+        operator: z.enum(['equals', 'notEquals', 'contains', 'notContains', 'gt', 'gte', 'lt', 'lte']),
+        values: z.array(z.union([z.string().max(250), z.number(), z.boolean()])).min(1).max(20),
+      }).strict()).max(20).optional(),
+      timeDimensions: z.array(z.object({
+        dimension: z.string().min(1).max(120),
+        granularity: z.enum(['day', 'week', 'month', 'quarter', 'year']).optional(),
+        dateRange: z.union([z.string().max(80), z.tuple([z.string().max(40), z.string().max(40)])]).optional(),
+      }).strict()).max(3).optional(),
+      compareDateRange: z.array(z.tuple([z.string().max(40), z.string().max(40)])).max(4).optional(),
+      order: z.record(z.string().max(120), z.enum(['asc', 'desc'])).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }).strict(),
+  }).strict(),
+  semantic_explain: z.object({ member: z.string().min(1).max(120) }),
 };
 
 export type ToolCatalogEntry = { id: string; description: string; input: unknown; output?: unknown; version?: number; readOnly?: boolean; source?: string };
@@ -67,6 +88,7 @@ export type ToolExecutionContext = {
   catalog: ToolCatalogEntry[];
   backendTools?: BackendTools;
   progress?: (event: string, data: Record<string, unknown>) => Promise<void> | void;
+  audit?: (action: string, details: Record<string, unknown>) => Promise<void> | void;
   restore: (value: unknown, schema?: unknown) => unknown;
 };
 export type PlannedToolSelection = { id: string; args: unknown };
@@ -74,7 +96,9 @@ export type PlannedToolSelection = { id: string; args: unknown };
 type RegisteredTool = {
   id: string;
   progressName?: string;
+  version?: number;
   description: string;
+  source?: string;
   schema: z.ZodTypeAny;
   answerStrategy?: 'document-inventory' | 'dataset-inventory' | 'structured-rows';
   authorize: (args: unknown, context: ToolExecutionContext) => boolean;
@@ -126,6 +150,8 @@ export function createAgentToolRegistry(deps: {
   typegraph: TypegraphService;
   structuredData?: StructuredDataService;
   backendTools?: BackendTools;
+  semanticAnalytics?: SemanticAnalyticsService;
+  capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
   executionContext?: { conversationId: string; logicalRequestId: string };
 }) {
   const builtin = new Map<string, RegisteredTool>();
@@ -134,7 +160,78 @@ export function createAgentToolRegistry(deps: {
     builtin.set(tool.id, tool);
   };
 
-  register({
+  const capabilities = deps.capabilities ?? { semanticAnalytics: true, rag: true, mcp: true, customTools: true };
+  if (deps.semanticAnalytics && capabilities.semanticAnalytics) {
+    register({
+      id: 'semantic_discover',
+      source: 'semantic',
+      version: 1,
+      description: 'Discover the live Atomic semantic catalog before planning structured analytics: domains, measures, dimensions, time fields, units, filters, relationships, and documented limitations. Use this when a requested metric or grouping needs mapping to supported fields; discovery does not require optional filters.',
+      schema: builtinToolSchemas.semantic_discover,
+      authorize: (_args, context) => scoped(context) && Boolean(context.audit),
+      execute: async ({ domain }, context) => {
+        await context.audit!('AI_SEMANTIC_DISCOVER', { requestId: context.requestId, domain: domain ?? 'all' });
+        return deps.semanticAnalytics!.discover(domain);
+      },
+      evidence: (result) => ({ name: 'semantic_discover', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
+    });
+    register({
+      id: 'semantic_query',
+      source: 'semantic',
+      version: 1,
+      description: 'Run authorized Atomic semantic analytics after resolving requested metrics to discovered members. Supports database-side aggregation, ranking, grouping, filters, time ranges, comparisons, ratios, and calculations exposed by the semantic model. Optional filters may be omitted. Quantity totals require a single compatible measurement unit; only use verified relationships.',
+      schema: builtinToolSchemas.semantic_query,
+      authorize: (_args, context) => scoped(context) && Boolean(context.audit),
+      execute: async ({ query }: { query: any }, context) => {
+        const selectedMembers = [
+          ...(query.measures ?? []),
+          ...(query.dimensions ?? []),
+          ...(query.segments ?? []),
+          ...(query.timeDimensions ?? []).map(({ dimension }: { dimension: string }) => dimension),
+        ];
+        const details = {
+          requestId: context.requestId,
+          selectedMembers,
+          filterMembers: (query.filters ?? []).map(({ member, operator }: { member: string; operator: string }) => ({ member, operator })),
+          compareDateRangeCount: query.compareDateRange?.length ?? 0,
+        };
+        const startedAt = performance.now();
+        await context.audit!('AI_SEMANTIC_QUERY_STARTED', details);
+        try {
+          const result = await deps.semanticAnalytics!.query(query);
+          await context.audit!('AI_SEMANTIC_QUERY_COMPLETED', {
+            ...details,
+            rowCount: result.data.length,
+            latencyMs: Math.round(performance.now() - startedAt),
+          });
+          return result;
+        } catch (error) {
+          await context.audit!('AI_SEMANTIC_QUERY_FAILED', {
+            ...details,
+            latencyMs: Math.round(performance.now() - startedAt),
+            errorCode: error instanceof Error && /^SEMANTIC_[A-Z0-9_]+$/.test(error.message) ? error.message : 'SEMANTIC_QUERY_FAILED',
+          });
+          throw error;
+        }
+      },
+      evidence: (result) => ({ name: 'semantic_query', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
+    });
+    register({
+      id: 'semantic_explain',
+      source: 'semantic',
+      version: 1,
+      description: 'Explain an Atomic semantic member, including its source and calculation.',
+      schema: builtinToolSchemas.semantic_explain,
+      authorize: (_args, context) => scoped(context) && Boolean(context.audit),
+      execute: async ({ member }, context) => {
+        await context.audit!('AI_SEMANTIC_EXPLAIN', { requestId: context.requestId, member });
+        return deps.semanticAnalytics!.explain(member);
+      },
+      evidence: (result) => ({ name: 'semantic_explain', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
+    });
+  }
+
+  if (capabilities.rag) register({
     id: 'document_search',
     progressName: 'documentSearch',
     description: 'Retrieve authorized indexed document passages by content, document ID, exact or partial filename, prior authorized document reference, or persisted storage folder. If a filename matches multiple active documents, ask which one. Use document mode for whole-document requests; it pages active chunks within the available context and reports measured coverage. Folder metadata comes from the stored document record; the TypeGraph collection is identified separately. A PDF narrative is document content; structured dataset tools are only for actual CSV/Excel rows and columns.',
@@ -143,7 +240,7 @@ export function createAgentToolRegistry(deps: {
     execute: async ({ query, source, documentId, folder, mode = 'relevant', offset = 0 }, context) => {
       const startedAt = performance.now();
       const documentMode = mode === 'document';
-      const contextLimit = Math.max(1, Math.floor(Math.min(context.maxContextChars, config.answerMaxContextChars) * 0.6));
+      const contextLimit = Math.max(1, Math.floor(context.maxContextChars * 0.6));
       const emptyResult = () => ({
         query,
         hits: [] as Awaited<ReturnType<TypegraphService['searchDocuments']>>['hits'],
@@ -300,7 +397,7 @@ export function createAgentToolRegistry(deps: {
           documentVersionId: hit.citation.documentVersionId ?? null,
           indexGeneration: Number.isInteger(hit.metadata.indexGeneration) ? hit.metadata.indexGeneration : null,
         }])).values()],
-        providerTrust: resolveProviderTrust('ollama', config.ollamaUrl),
+        providerTrust: await deps.typegraph.providerTrust(),
         durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
       }));
       return { ...result, ...(coverage ? { coverage } : {}) };
@@ -318,7 +415,7 @@ export function createAgentToolRegistry(deps: {
           : {}),
     }),
   });
-  register({
+  if (capabilities.rag) register({
     id: 'list_documents',
     description: 'List authorized active indexed files for workspace inventory, document resolution, or stored-folder location. Results distinguish the ICN AI TypeGraph collection from the actual DTOS or LOCAL storage provider and persisted folder metadata.',
     schema: builtinToolSchemas.list_documents,
@@ -338,7 +435,7 @@ export function createAgentToolRegistry(deps: {
     },
     evidence: (result) => ({ name: 'listDocuments', kind: 'structured', result }),
   });
-  if (deps.structuredData) {
+  if (capabilities.rag && deps.structuredData) {
     register({
       id: 'dataset_discovery',
       progressName: 'datasetDiscovery',
@@ -407,14 +504,20 @@ export function createAgentToolRegistry(deps: {
 
   async function catalog(principal: AuthPrincipal): Promise<ToolCatalogEntry[]> {
     const custom = (await deps.backendTools?.catalog(principal)) ?? [];
-    const builtinCatalog = [...builtin.values()].map(({ id, description, schema }) => ({
+    const builtinCatalog = [...builtin.values()].map(({ id, description, schema, version, source }) => ({
       id,
       description,
       input: z.toJSONSchema(schema),
       readOnly: true,
-      source: 'RAG',
+      source: source ?? 'RAG',
+      ...(version !== undefined ? { version } : {}),
     }));
-    return [...builtinCatalog, ...custom];
+    const enabledCustom = custom.filter(({ id, source }) =>
+      id.startsWith('mcp_') || source === 'MCP_CLIENT'
+        ? capabilities.mcp
+        : capabilities.customTools,
+    );
+    return [...builtinCatalog, ...enabledCustom];
   }
 
   function resolve(id: string, context: ToolExecutionContext, catalogEntry?: ToolCatalogEntry): RegisteredTool | undefined {
@@ -488,6 +591,7 @@ export function createAgentToolRegistry(deps: {
       status: 'executed' as const,
       result: {
         ...tool.evidence(result, parsed.data, context),
+        ...(tool.version !== undefined ? { version: tool.version } : {}),
         input: parsed.data,
         capturedAt: new Date().toISOString(),
         ...(inputSchema ? { inputSchema } : {}),

@@ -22,7 +22,7 @@ import { llmUsageLogSchema } from "../../lib/api/schemas";
 import { documentOcrText } from "./llm-management.i18n";
 
 type UsageLog = z.infer<typeof llmUsageLogSchema>;
-type LlmRole = "planner" | "answer";
+type LlmRole = "router" | "planner" | "answer" | "rag";
 const providerLabels: Record<string, string> = {
   ollama: "Ollama",
   google: "Google Gemini",
@@ -114,6 +114,13 @@ export function LlmManagement() {
   >({});
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [testCapabilities, setTestCapabilities] = useState({ semanticAnalytics: true, rag: false, mcp: false, customTools: false });
+  const [testQuestion, setTestQuestion] = useState("");
+  const [testResult, setTestResult] = useState<{ answer: string; toolsCalled: string[]; timing: Record<string, number | null> } | null>(null);
+  const testAgent = useMutation({
+    mutationFn: () => api.testAgent(testQuestion, testCapabilities),
+    onSuccess: (result) => setTestResult(result),
+  });
   const [managementIssue, setManagementIssue] = useState("");
   const range = useMemo(
     () => dateRange(filter, fromDate, toDate),
@@ -140,6 +147,12 @@ export function LlmManagement() {
   const ocrSettings = useQuery({
     queryKey: ["llm-document-extraction-settings"],
     queryFn: ({ signal }) => api.llmRuntimeSettings(signal),
+    enabled: !!auth.session,
+    retry: 0,
+  });
+  const ocrModels = useQuery({
+    queryKey: ["llm-ocr-models"],
+    queryFn: ({ signal }) => api.llmOcrModels(signal),
     enabled: !!auth.session,
     retry: 0,
   });
@@ -221,7 +234,7 @@ export function LlmManagement() {
       setManagementIssue("");
       setRoleChoices((current) => ({ ...current, [variables.role]: undefined }));
       setNotice(
-        `${variables.role === "planner" ? "Planning / Routing / Thinking" : "Answer Generation"} configuration saved.`,
+        `${variables.role === "router" ? "Routing" : variables.role === "planner" ? "Planning" : variables.role === "rag" ? "RAG" : "Answer Generation"} configuration saved.`,
       );
       setError("");
       await qc.invalidateQueries({ queryKey: ["llm-role-configurations"] });
@@ -231,7 +244,7 @@ export function LlmManagement() {
   const updateOcrSettings = useMutation({
     mutationFn: (settings: Record<string, string>) => api.updateLlmRuntimeSettings(settings),
     onSuccess: async () => {
-      await ocrSettings.refetch();
+      await Promise.all([ocrSettings.refetch(), ocrModels.refetch(), models.refetch(), providers.refetch()]);
       setNotice(ocrText.saved);
       setError("");
     },
@@ -239,16 +252,22 @@ export function LlmManagement() {
   });
   const providerRows = providers.data ?? [];
   const modelRows = models.data ?? [];
-  const selectableModels = modelRows.filter(
-    (model) =>
-      model.enabled &&
-      model.available &&
-      model.compatible &&
-      (model.provider === "ollama" ||
-        providerRows.some(
-          (provider) => provider.id === model.provider && provider.configured,
-        )),
+  const configuredModels = modelRows.filter((model) =>
+    model.enabled && model.available && (model.provider === "ollama" ||
+      providerRows.some((provider) => provider.id === model.provider && provider.configured)),
   );
+  const selectableModels = configuredModels.filter((model) => model.compatible);
+  const ragSelectableModels = configuredModels.filter((model) => {
+    const capabilities = model.capabilities as Record<string, unknown> | undefined;
+    return model.provider === "ollama" ? capabilities?.completion === true : capabilities?.embedding !== true;
+  });
+  const ollamaModels = modelRows.filter((model) => model.provider === "ollama" && model.enabled && model.available);
+  const modelsWith = (capability: string) => ollamaModels.filter((model) => {
+    const capabilities = model.capabilities as Record<string, unknown> | undefined;
+    return Boolean(capabilities?.[capability]) && (capability !== "embedding" || typeof capabilities?.embeddingDimensions === "number");
+  });
+  const localProvider = providerRows.find((provider) => provider.id === "ollama") as (typeof providerRows[number] & { approvedEndpoints?: string[] }) | undefined;
+  const localSettings = ocrSettings.data?.settings;
   const allUsage = (summary.data?.data ?? []).filter(
     (row) => !providerFilter || row.provider === providerFilter,
   );
@@ -344,7 +363,7 @@ export function LlmManagement() {
     description: string,
   ) {
     const selection = roleChoice(role);
-    const candidates = selectableModels.filter(
+    const candidates = (role === "rag" ? ragSelectableModels : selectableModels).filter(
       (model) => model.provider === selection.provider,
     );
     const configuredProviders = providerRows.filter(
@@ -441,9 +460,9 @@ export function LlmManagement() {
             )}
           </span>
           <span className="llm-role-source-current">
-            {selection.current?.provider === "ollama"
-              ? "Local"
-              : selection.current?.source ?? "Unavailable"}
+            {selection.current
+              ? selection.current.provider === "ollama" ? "Local" : "Global"
+              : "Unavailable"}
           </span>
         </p>
         <div className="llm-role-selectors">
@@ -526,8 +545,7 @@ export function LlmManagement() {
           <div>
             <h3>AI providers</h3>
             <p>
-              Configure model roles for Planning and Answer Generation, and
-              select the models used for planning and answers.
+              Configure Router, Planning, Answer Generation, and RAG models.
             </p>
           </div>
           <button
@@ -582,61 +600,112 @@ export function LlmManagement() {
               <div>
                 <h3>Model roles</h3>
                 <p>
-                  Configure Planning and Answer Generation separately. Changes
-                  apply to new requests.
+                  Configure Router, Planning, Answer Generation, and RAG separately. Changes apply to new requests.
                 </p>
               </div>
             </div>
             <div className="llm-role-config-grid">
+              {roleConfigurationCard("router", "Router", "Select the model that routes Agent requests.")}
               {roleConfigurationCard(
                 "planner",
-                "Planning / Routing / Thinking",
-                "Select the model that plans and routes Agent work.",
+                "Planning",
+                "Select the model that plans Agent work.",
               )}
               {roleConfigurationCard(
                 "answer",
                 "Answer Generation",
                 "Select the model that writes answers for users.",
               )}
+              {roleConfigurationCard(
+                "rag",
+                "RAG",
+                "Select the model used for retrieval ranking and optional graph extraction.",
+              )}
             </div>
-            <div className="llm-config-heading" style={{ marginTop: 24 }}>
-              <div>
-                <h3>{ocrText.title}</h3>
-                <p>{ocrText.description}</p>
-              </div>
-            </div>
-            <div className="llm-role-config-grid">
-              <label className="llm-role-card">
-                <span>{ocrText.enabled}</span>
-                <select aria-label={ocrText.enabled} value={ocrSettings.data!.settings.DOCUMENT_OCR_ENABLED} onChange={(event) => updateOcrSettings.mutate({ DOCUMENT_OCR_ENABLED: event.target.value })}>
-                  <option value="true">{ocrText.enabledOption}</option><option value="false">{ocrText.disabledOption}</option>
-                </select>
-                <span>{ocrText.provider}</span>
-              </label>
-              <label className="llm-role-card">
-                <span>{ocrText.model}</span>
-                <select aria-label={ocrText.model} value={ocrSettings.data!.settings.DOCUMENT_OCR_MODEL} onChange={(event) => updateOcrSettings.mutate({ DOCUMENT_OCR_MODEL: event.target.value })}>
-                  <option value={ocrSettings.data!.settings.DOCUMENT_OCR_MODEL}>{ocrSettings.data!.settings.DOCUMENT_OCR_MODEL} (configured)</option>
-                  {(models.data ?? []).filter((model) => model.provider === "ollama" && model.local && model.enabled && model.available).map((model) => <option key={model.id} value={model.modelId}>{model.displayName || model.modelId}</option>)}
-                </select>
-                <span>{ocrText.registerModel}</span>
-              </label>
-              {([
-                ["DOCUMENT_OCR_TIMEOUT_MS", ocrText.timeout],
-                ["DOCUMENT_OCR_CONCURRENCY", ocrText.concurrency],
-                ["DOCUMENT_OCR_MAX_OUTPUT_TOKENS", ocrText.outputTokens],
-                ["DOCUMENT_PDF_RENDER_DPI", ocrText.dpi],
-                ["DOCUMENT_PDF_NATIVE_MIN_CHARS", ocrText.nativeChars],
-                ["DOCUMENT_PDF_NATIVE_MIN_COVERAGE", ocrText.nativeCoverage],
-                ["DOCUMENT_PDF_IMAGE_COVERAGE_THRESHOLD", ocrText.imageCoverage],
-              ] as const).map(([key, label]) => (
-                <label className="llm-role-card" key={key}>
-                  <span>{label}</span>
-                  <input key={`${key}:${ocrSettings.data!.settings[key]}`} type="number" min={0} step={key.includes("COVERAGE") ? 0.01 : 1} defaultValue={ocrSettings.data!.settings[key]} onBlur={(event) => { if (event.currentTarget.value !== ocrSettings.data!.settings[key]) updateOcrSettings.mutate({ [key]: event.currentTarget.value }); }} />
+            <section className="ocr-settings-card" aria-labelledby="ocr-settings-title">
+              <header className="ocr-settings-header">
+                <span className="ocr-settings-icon"><MessageSquareText size={19} /></span>
+                <div className="ocr-settings-intro">
+                  <div className="ocr-settings-title-row">
+                    <h3 id="ocr-settings-title">{ocrText.title}</h3>
+                    <span className={`ocr-settings-status ${ocrSettings.data!.settings.DOCUMENT_OCR_ENABLED === "true" ? "is-enabled" : "is-disabled"}`}>
+                      {ocrSettings.data!.settings.DOCUMENT_OCR_ENABLED === "true" ? ocrText.enabledOption : ocrText.disabledOption}
+                    </span>
+                  </div>
+                  <p>{ocrText.description}</p>
+                </div>
+              </header>
+              <div className="ocr-settings-primary">
+                <label className="ocr-setting-field">
+                  <span>{ocrText.enabled}</span>
+                  <select aria-label={ocrText.enabled} value={ocrSettings.data!.settings.DOCUMENT_OCR_ENABLED} onChange={(event) => updateOcrSettings.mutate({ DOCUMENT_OCR_ENABLED: event.target.value })}>
+                    <option value="true">{ocrText.enabledOption}</option><option value="false">{ocrText.disabledOption}</option>
+                  </select>
+                  <small>{ocrText.provider}</small>
                 </label>
-              ))}
-            </div>
-            <p className="llm-permission">{ocrText.unavailable}</p>
+                <div className="ocr-setting-field">
+                  <label htmlFor="ocr-model-select">{ocrText.model}</label>
+                  <div className="ocr-model-control">
+                    <select id="ocr-model-select" aria-label={ocrText.model} value={ocrModels.data?.includes(ocrSettings.data!.settings.DOCUMENT_OCR_MODEL) ? ocrSettings.data!.settings.DOCUMENT_OCR_MODEL : ""} disabled={!ocrModels.data?.length || updateOcrSettings.isPending} onChange={(event) => updateOcrSettings.mutate({ DOCUMENT_OCR_MODEL: event.target.value })}>
+                      {ocrModels.data?.length ? <option value="" disabled>{ocrText.chooseModel}</option> : <option value="">{ocrModels.isError ? ocrText.modelsUnavailable : ocrModels.isLoading ? ocrText.loadingModels : ocrText.noModels}</option>}
+                      {(ocrModels.data ?? []).map((model) => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                    <button type="button" className="button secondary" onClick={() => ocrModels.refetch()} disabled={ocrModels.isFetching} aria-label={ocrText.refreshModels} title={ocrText.refreshModels}><RefreshCw size={16} className={ocrModels.isFetching ? "spin" : ""} /></button>
+                  </div>
+                  <small>{ocrModels.isError ? errorText(ocrModels.error) : ocrModels.data?.length ? ocrText.selectCompatible : ocrText.noModels}</small>
+                </div>
+              </div>
+              <details className="ocr-settings-advanced">
+                <summary><span>{ocrText.advancedSettings}</span><ChevronDown size={16} aria-hidden="true" /></summary>
+                <div className="ocr-settings-grid">
+                  {([
+                    ["DOCUMENT_OCR_TIMEOUT_MS", ocrText.timeout],
+                    ["DOCUMENT_OCR_CONCURRENCY", ocrText.concurrency],
+                    ["DOCUMENT_OCR_CONTEXT_WINDOW", ocrText.contextWindow],
+                    ["DOCUMENT_OCR_MAX_OUTPUT_TOKENS", ocrText.outputTokens],
+                    ["DOCUMENT_OCR_TEMPERATURE", ocrText.temperature],
+                    ["DOCUMENT_PDF_RENDER_DPI", ocrText.dpi],
+                    ["DOCUMENT_PDF_NATIVE_MIN_CHARS", ocrText.nativeChars],
+                    ["DOCUMENT_PDF_NATIVE_MIN_COVERAGE", ocrText.nativeCoverage],
+                    ["DOCUMENT_PDF_IMAGE_COVERAGE_THRESHOLD", ocrText.imageCoverage],
+                  ] as const).map(([key, label]) => (
+                    <label className="ocr-setting-field" key={key}>
+                      <span>{label}</span>
+                      <input key={`${key}:${ocrSettings.data!.settings[key]}`} type="number" min={key === "DOCUMENT_OCR_CONTEXT_WINDOW" ? 1024 : 0} max={key === "DOCUMENT_OCR_CONTEXT_WINDOW" ? 131072 : key === "DOCUMENT_OCR_TEMPERATURE" ? 2 : undefined} step={key.includes("COVERAGE") || key === "DOCUMENT_OCR_TEMPERATURE" ? 0.01 : 1} defaultValue={ocrSettings.data!.settings[key]} onBlur={(event) => { if (event.currentTarget.value !== ocrSettings.data!.settings[key]) updateOcrSettings.mutate({ [key]: event.currentTarget.value }); }} />
+                    </label>
+                  ))}
+                </div>
+              </details>
+              <p className="ocr-settings-note"><ShieldCheck size={15} />{ocrText.unavailable}</p>
+            </section>
+            <section className="ocr-settings-card" aria-labelledby="rag-settings-title">
+              <header className="ocr-settings-header"><div className="ocr-settings-intro"><h3 id="rag-settings-title">Vision, Embedding &amp; RAG</h3><p>These selections are shared by the API and document worker.</p></div></header>
+              <div className="ocr-settings-grid">
+                <label className="ocr-setting-field"><span>Ollama endpoint</span><select value={localSettings?.OLLAMA_BASE_URL ?? ""} disabled={updateOcrSettings.isPending} onChange={(event) => updateOcrSettings.mutate({ OLLAMA_BASE_URL: event.target.value })}><option value="">Select an approved endpoint</option>{(localProvider?.approvedEndpoints ?? []).map((url) => <option key={url} value={url}>{url}</option>)}</select></label>
+                <label className="ocr-setting-field"><span>Vision model</span><select value={localSettings?.DOCUMENT_VISION_MODEL ?? ""} disabled={updateOcrSettings.isPending || !modelsWith("vision").length} onChange={(event) => updateOcrSettings.mutate({ DOCUMENT_VISION_MODEL: event.target.value })}><option value="">Select a vision model</option>{modelsWith("vision").filter((model) => Boolean((model.capabilities as Record<string, unknown> | undefined)?.completion) && !Boolean((model.capabilities as Record<string, unknown> | undefined)?.embedding)).map((model) => <option key={model.modelId} value={model.modelId}>{model.modelId}</option>)}</select></label>
+                <label className="ocr-setting-field"><span>Embedding model</span><select value={localSettings?.EMBEDDING_MODEL ?? ""} disabled={updateOcrSettings.isPending || !modelsWith("embedding").length} onChange={(event) => updateOcrSettings.mutate({ EMBEDDING_MODEL: event.target.value })}><option value="">Select an embedding model</option>{modelsWith("embedding").map((model) => { const dimensions = (model.capabilities as Record<string, unknown> | undefined)?.embeddingDimensions; return <option key={model.modelId} value={model.modelId}>{model.modelId}{typeof dimensions === "number" ? ` · ${dimensions} dimensions` : ""}</option>; })}</select><small>Vector dimensions are detected and protected by the backend.</small></label>
+                <label className="ocr-setting-field"><span>Rerank retrieval results</span><select value={localSettings?.TYPEGRAPH_RERANK ?? "false"} onChange={(event) => updateOcrSettings.mutate({ TYPEGRAPH_RERANK: event.target.value })}><option value="false">Off</option><option value="true">On</option></select></label>
+                <label className="ocr-setting-field"><span>Extract entity graph during indexing</span><select value={localSettings?.TYPEGRAPH_GRAPH_EXTRACTION ?? "false"} onChange={(event) => updateOcrSettings.mutate({ TYPEGRAPH_GRAPH_EXTRACTION: event.target.value })}><option value="false">Off</option><option value="true">On</option></select></label>
+                <label className="ocr-setting-field"><span>Ollama reasoning</span><select value={localSettings?.OLLAMA_THINK ?? "false"} onChange={(event) => updateOcrSettings.mutate({ OLLAMA_THINK: event.target.value })}><option value="false">Off</option><option value="true">On</option></select></label>
+                <label className="ocr-setting-field"><span>Minimum retrieval score</span><input type="number" min="0" max="1" step="0.01" key={localSettings?.TYPEGRAPH_MIN_SCORE} defaultValue={localSettings?.TYPEGRAPH_MIN_SCORE} onBlur={(event) => { if (event.currentTarget.value && event.currentTarget.value !== localSettings?.TYPEGRAPH_MIN_SCORE) updateOcrSettings.mutate({ TYPEGRAPH_MIN_SCORE: event.currentTarget.value }); }} /></label>
+                <label className="ocr-setting-field"><span>Query language</span><select value={localSettings?.AGENT_RETRIEVAL_QUERY_LANGUAGE ?? "auto"} onChange={(event) => updateOcrSettings.mutate({ AGENT_RETRIEVAL_QUERY_LANGUAGE: event.target.value })}><option value="auto">Automatic</option><option value="original">Original language</option><option value="english">English</option></select></label>
+                {([
+                  ["AGENT_REQUEST_TIMEOUT_MS", "Request timeout (ms)"],
+                  ["AGENT_HISTORY_MESSAGES", "Conversation history messages"],
+                  ["AGENT_HISTORY_MESSAGE_CHARS", "History characters per message"],
+                  ["ANSWER_MAX_CONTEXT_CHARS", "Answer context characters"],
+                  ["ANSWER_STREAM_MAX_DURATION_MS", "Answer stream limit (ms)"],
+                  ["PLANNER_MAX_OUTPUT_TOKENS", "Planner output token limit"],
+                  ["ANSWER_MAX_OUTPUT_TOKENS", "Answer output token limit"],
+                  ["SITEPILOT_CHUNK_MAX_TOKENS", "Chunk maximum tokens"],
+                  ["SITEPILOT_CHUNK_TARGET_TOKENS", "Chunk target tokens"],
+                  ["SITEPILOT_CHUNK_MIN_TOKENS", "Chunk minimum tokens"],
+                  ["SITEPILOT_CHUNK_OVERLAP_TOKENS", "Chunk overlap tokens"],
+                ] as const).map(([key, label]) => <label className="ocr-setting-field" key={key}><span>{label}</span><input type="number" min={key.endsWith("MAX_OUTPUT_TOKENS") ? 0 : 1} key={`${key}:${localSettings?.[key]}`} defaultValue={localSettings?.[key]} onBlur={(event) => { if (event.currentTarget.value !== localSettings?.[key]) updateOcrSettings.mutate({ [key]: event.currentTarget.value }); }} /></label>)}
+              </div>
+              <button type="button" className="button secondary" disabled={!canManage || syncModels.isPending} onClick={() => syncModels.mutate()}><RefreshCw size={15} /> Refresh Ollama models</button>
+              {!ollamaModels.length && <p role="status">No compatible local models discovered. Check the approved endpoint and refresh.</p>}
+            </section>
           </>
         )}
         {notice && (
@@ -654,6 +723,39 @@ export function LlmManagement() {
             </button>
           </div>
         )}
+      </section>
+
+      <section className="panel setting-panel agent-capabilities-panel" aria-labelledby="agent-capabilities-title">
+        <div className="agent-capabilities-heading">
+          <div className="agent-capabilities-mark"><BrainCircuit size={19} /></div>
+          <div><span className="agent-capabilities-eyebrow">ISOLATED TEST LAB</span><h3 id="agent-capabilities-title">Agent Capabilities</h3><p>Choose which tools the agent can see and use in this test session.</p></div>
+          <span className="agent-capabilities-count">{Object.values(testCapabilities).filter(Boolean).length} of 4 enabled</span>
+        </div>
+        <div className="agent-capability-options" aria-label="Test capabilities">
+          {([
+            ["semanticAnalytics", "Semantic Analytics", "Query structured Atomic business data.", BrainCircuit],
+            ["rag", "RAG", "Search authorized documents and datasets.", Search],
+            ["mcp", "MCP", "Use enabled MCP server integrations.", Activity],
+            ["customTools", "Custom Tools", "Use configured custom integrations.", ShieldCheck],
+          ] as const).map(([key, label, description, Icon]) => (
+            <label className={`agent-capability-card${testCapabilities[key] ? " is-enabled" : ""}`} key={key}>
+              <input type="checkbox" checked={testCapabilities[key]} onChange={(event) => setTestCapabilities((current) => ({ ...current, [key]: event.target.checked }))} />
+              <span className="agent-capability-icon"><Icon size={17} /></span>
+              <span className="agent-capability-copy"><strong>{label}</strong><small>{description}</small></span>
+              <span className="agent-capability-state">{testCapabilities[key] ? "On" : "Off"}</span>
+            </label>
+          ))}
+        </div>
+        <form className="agent-test-form" onSubmit={(event) => { event.preventDefault(); setTestResult(null); testAgent.mutate(); }}>
+          <label className="ocr-setting-field" htmlFor="agent-test-question"><span>Test question</span><textarea id="agent-test-question" value={testQuestion} maxLength={6000} placeholder="Ask a question using the enabled capabilities…" onChange={(event) => setTestQuestion(event.target.value)} required /></label>
+          <div className="agent-test-actions">
+            <button className="agent-test-sample" type="button" onClick={() => setTestQuestion("Toplam kaç günlük raporumuz var?")}>Use sample: Daily report count</button>
+            <button className="button primary" type="submit" disabled={!canManage || !testQuestion.trim() || testAgent.isPending}>{testAgent.isPending ? <><LoaderCircle className="spin" size={15} /> Running…</> : <><Activity size={15} /> Run test</>}</button>
+          </div>
+        </form>
+        {testAgent.error && <p className="inline-error" role="alert">{errorText(testAgent.error)}</p>}
+        {testResult && <div className="agent-capability-result" aria-live="polite"><div className="agent-test-result-heading"><span><Check size={15} /> Test complete</span><small>{typeof testResult.timing.totalMs === "number" ? `${i18n.format(testResult.timing.totalMs)} ms` : "Timing unavailable"}</small></div><div className="agent-test-answer"><strong>Answer</strong><p>{testResult.answer}</p></div><div className="agent-test-tool-list"><strong>Tools called</strong>{testResult.toolsCalled.length ? testResult.toolsCalled.map((tool) => <code key={tool}>{tool}</code>) : <span>No tools were called</span>}</div></div>}
+        <p className="agent-capabilities-note"><ShieldCheck size={14} /> These controls apply only to test runs. Regular conversations retain the complete toolset.</p>
       </section>
 
       <section id="usage" className="panel setting-panel llm-usage-panel">

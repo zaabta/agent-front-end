@@ -17,19 +17,8 @@ export interface SmartChunk {
   paragraphEnd?: number;
 }
 
-const MAX_TOKENS = positiveInt(process.env.SITEPILOT_CHUNK_MAX_TOKENS, 480);
-const TARGET_TOKENS = Math.min(positiveInt(process.env.SITEPILOT_CHUNK_TARGET_TOKENS, 360), MAX_TOKENS);
-const MIN_TOKENS = Math.min(positiveInt(process.env.SITEPILOT_CHUNK_MIN_TOKENS, 80), TARGET_TOKENS);
-const OVERLAP_TOKENS = Math.min(
-  positiveInt(process.env.SITEPILOT_CHUNK_OVERLAP_TOKENS, 40),
-  Math.floor(MAX_TOKENS / 4),
-);
-const TABLE_TARGET_TOKENS = Math.max(TARGET_TOKENS, MAX_TOKENS - 30);
-
-function positiveInt(value: string | undefined, fallback: number): number {
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
+export type SmartChunkSettings = { maxTokens: number; targetTokens: number; minTokens: number; overlapTokens: number; tableTargetTokens?: number };
+export const smartChunkSettings: SmartChunkSettings = { maxTokens: 480, targetTokens: 360, tableTargetTokens: 450, minTokens: 80, overlapTokens: 40 };
 
 // Conservative, deterministic estimate without a paid tokenizer service. The
 // 4-character floor bounds Latin text; Unicode word pieces handle Arabic/Turkish.
@@ -42,7 +31,8 @@ export function estimateTokens(text: string): number {
   return Math.max(wordEstimate, Math.ceil(text.length / 4));
 }
 
-function splitLong(text: string): string[] {
+function splitLong(text: string, settings: SmartChunkSettings): string[] {
+  const { maxTokens: MAX_TOKENS, targetTokens: TARGET_TOKENS } = settings;
   const sentences = text.split(/(?<=[.!?؟。])\s+|\n+/u).filter(Boolean);
   const result: string[] = [];
   let current = '';
@@ -146,7 +136,9 @@ function compactCellRange(addresses: string[], rowStart: number, rowEnd: number)
   return `${addresses[0]}:${addresses.at(-1)}`;
 }
 
-function tableBlocksFromCells(cells: ChunkableCell[], sourceType: string, filename: string): Block[] {
+function tableBlocksFromCells(cells: ChunkableCell[], sourceType: string, filename: string, settings: SmartChunkSettings): Block[] {
+  const { maxTokens: MAX_TOKENS, targetTokens: TARGET_TOKENS } = settings;
+  const TABLE_TARGET_TOKENS = Math.max(TARGET_TOKENS, MAX_TOKENS - 30);
   const bySheet = new Map<string, Map<number, ChunkableCell[]>>();
   for (const cell of cells) {
     const rows = bySheet.get(cell.sheetName) || new Map<number, ChunkableCell[]>();
@@ -271,7 +263,8 @@ function tableBlocksFromCells(cells: ChunkableCell[], sourceType: string, filena
   return blocks;
 }
 
-function blocksFor(sourceType: string, text: string): Block[] {
+function blocksFor(sourceType: string, text: string, settings: SmartChunkSettings): Block[] {
+  const { targetTokens: TARGET_TOKENS } = settings;
   if (['pdf', 'png', 'jpg', 'jpeg'].includes(sourceType)) {
     return [...text.matchAll(/(?:^|\n)Page\s+(\d+)\s*:\s*([\s\S]*?)(?=\nPage\s+\d+\s*:|$)/gi)]
       .map((m) => ({ text: m[2]!.trim(), pageNumber: Number(m[1]) }))
@@ -381,15 +374,21 @@ export function smartChunk(
   sourceType: string,
   identity: { documentId: string; documentVersionId?: string; originalFilename?: string },
   structuredCells?: ChunkableCell[],
+  configuredSettings: Partial<SmartChunkSettings> = {},
 ): SmartChunk[] {
+  const settings = { ...smartChunkSettings, ...configuredSettings };
+  const MAX_TOKENS = settings.maxTokens;
+  const TARGET_TOKENS = settings.targetTokens;
+  const MIN_TOKENS = settings.minTokens;
+  const OVERLAP_TOKENS = settings.overlapTokens;
   const normalizedType = sourceType.replace(/^\./, '').toLowerCase();
   const blocks =
     structuredCells?.length && ['csv', 'xls', 'xlsx'].includes(normalizedType)
-      ? tableBlocksFromCells(structuredCells, sourceType, identity.originalFilename || 'uploaded workbook')
-      : blocksFor(normalizedType, text);
+      ? tableBlocksFromCells(structuredCells, sourceType, identity.originalFilename || 'uploaded workbook', settings)
+      : blocksFor(normalizedType, text, settings);
   const output: Omit<SmartChunk, 'id' | 'index' | 'contentHash'>[] = [];
   for (const block of blocks) {
-    const segments = splitLong(block.text);
+    const segments = splitLong(block.text, settings);
     for (let i = 0; i < segments.length; i++) {
       let content = segments[i]!.trim();
       if (i > 0 && !['csv', 'xls', 'xlsx'].includes(sourceType.replace(/^\./, '').toLowerCase())) {
@@ -461,11 +460,3 @@ export function smartChunk(
     return { ...chunk, index, contentHash, id };
   });
 }
-
-export const smartChunkSettings = {
-  maxTokens: MAX_TOKENS,
-  targetTokens: TARGET_TOKENS,
-  tableTargetTokens: TABLE_TARGET_TOKENS,
-  minTokens: MIN_TOKENS,
-  overlapTokens: OVERLAP_TOKENS,
-};

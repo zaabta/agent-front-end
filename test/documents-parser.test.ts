@@ -8,6 +8,11 @@ import { DOCUMENT_EXTRACTION_DEFAULTS, parseOcrConfiguration } from '../src/docu
 import { extractImageText } from '../src/documents/ocr-extractor.js';
 import { extractableTextCoverage, formatPdfTables, parseDocument } from '../src/documents/parser.js';
 
+const testOllamaUrl = 'http://127.0.0.1:11434';
+config.approvedLocalModelEndpoints = [...new Set([...config.approvedLocalModelEndpoints, testOllamaUrl])];
+DOCUMENT_EXTRACTION_DEFAULTS.OLLAMA_BASE_URL = testOllamaUrl;
+DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_OCR_MODEL = 'glm-ocr:latest';
+
 async function docxFixture() {
   const zip = new JSZip();
   zip.file(
@@ -76,10 +81,13 @@ test('parses DOCX paragraphs and headings from an OOXML package', async () => {
 
 test('extracts native PDF text directly and routes scanned pages to dedicated local Ollama OCR', async (t) => {
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (_url: URL, init?: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', async (url: URL, init?: RequestInit) => {
     calls++;
+    if (String(url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }] });
+    if (String(url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
     const body = JSON.parse(String(init?.body));
     assert.equal(body.model, 'glm-ocr:latest');
+    assert.deepEqual(body.options, { num_ctx: 8192, num_predict: 2048, temperature: 0 });
     assert.ok(body.messages[0].images[0]);
     assert.match(body.messages[0].content, /^Text Recognition:/);
     return Response.json({ model: body.model, done: true, done_reason: 'stop', prompt_eval_count: 10, eval_count: 4, message: { content: 'Scanned resume text · Çağrı 00123 · 12,50 · 2026-02-03' } });
@@ -92,13 +100,15 @@ test('extracts native PDF text directly and routes scanned pages to dedicated lo
   const parsed = await parseDocument('scan.pdf', scanned);
   assert.match(parsed.text, /Page 1:\nScanned resume text · Çağrı 00123 · 12,50 · 2026-02-03/);
   assert.equal(parsed.extraction?.pages[0]?.mode, 'OCR');
-  assert.equal(calls, 1);
+  assert.equal(calls, 3);
 });
 
 test('mixed PDFs preserve native pages and OCR only sparse pages with original page numbers', async (t) => {
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (_url: URL, init?: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', async (url: URL, init?: RequestInit) => {
     calls++;
+    if (String(url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }] });
+    if (String(url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
     const body = JSON.parse(String(init?.body));
     return Response.json({ model: body.model, done: true, done_reason: 'stop', message: { content: 'OCR content from page two' } });
   });
@@ -108,7 +118,7 @@ test('mixed PDFs preserve native pages and OCR only sparse pages with original p
   assert.match(parsed.text, /Page 2:\nOCR content from page two/);
   assert.equal(parsed.extraction?.pages[0]?.mode, 'NATIVE');
   assert.equal(parsed.extraction?.pages[1]?.mode, 'OCR');
-  assert.equal(calls, 1);
+  assert.equal(calls, 3);
 });
 
 test('PDF text coverage identifies image-only pages and gives searchable pages a full score', () => {
@@ -138,12 +148,14 @@ test('engineering PDF table extraction retains each measurement with its origina
 
 test('unavailable configured OCR model fails explicitly without Vision fallback', async (t) => {
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
     calls++;
+    if (String(url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }] });
+    if (String(url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
     return new Response(null, { status: 404 });
   });
   await assert.rejects(() => parseDocument('scan.pdf', pdfFixture('__vector__')), /DOCUMENT_OCR_MODEL_UNAVAILABLE/);
-  assert.equal(calls, 1);
+  assert.equal(calls, 3);
 });
 
 test('hybrid page retains native text and adds OCR text without duplicating exact lines', async (t) => {
@@ -153,7 +165,9 @@ test('hybrid page retains native text and adds OCR text without duplicating exac
   t.mock.method(PDFParse.prototype, 'getScreenshot', async () => ({
     pages: [{ data: Buffer.from('synthetic-render') }],
   }) as never);
-  t.mock.method(globalThis, 'fetch', async (_url: URL, init?: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', async (url: URL, init?: RequestInit) => {
+    if (String(url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }] });
+    if (String(url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
     const body = JSON.parse(String(init?.body));
     return Response.json({ model: body.model, done: true, done_reason: 'stop', message: { content: 'Searchable block\nScanned block' } });
   });
@@ -181,14 +195,18 @@ test('empty scanned pages retain page metadata without indexing placeholder text
 
 test('truncated OCR responses fail explicitly and external Ollama endpoints are rejected', async (t) => {
   const settings = parseOcrConfiguration(DOCUMENT_EXTRACTION_DEFAULTS);
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ done: true, done_reason: 'length', message: { content: 'partial' } }));
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    if (String(url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }] });
+    if (String(url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
+    return Response.json({ done: true, done_reason: 'length', message: { content: 'partial' } });
+  });
   await assert.rejects(() => extractImageText(Buffer.from('synthetic'), settings), /DOCUMENT_OCR_INCOMPLETE/);
-  const originalEndpoint = config.ollamaUrl;
-  config.ollamaUrl = 'https://ollama.example.invalid';
+  const originalEndpoint = settings.ollamaUrl;
+  settings.ollamaUrl = 'https://ollama.example.invalid';
   try {
     await assert.rejects(() => extractImageText(Buffer.from('synthetic'), settings), /DOCUMENT_OCR_REQUIRES_APPROVED_LOCAL_OLLAMA/);
   } finally {
-    config.ollamaUrl = originalEndpoint;
+    settings.ollamaUrl = originalEndpoint;
   }
 });
 

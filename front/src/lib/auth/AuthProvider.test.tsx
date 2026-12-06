@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { AuthProvider } from "./AuthProvider";
+import { AuthProvider, useAuth } from "./AuthProvider";
 import AccountAuthControls from "./AccountAuthControls";
 import { session } from "./session";
 import { http } from "../api/client";
@@ -72,6 +72,39 @@ describe("credential auth flow", () => {
     await waitFor(() => expect(session.getAccessToken()).toBeNull());
     expect(calls).toEqual(["post /api/auth/login", "post /api/auth/logout"]);
     qc.clear();
+  });
+  it("registers an account then logs in with the same credentials", async () => {
+    const calls: string[] = [];
+    http.defaults.adapter = async (config) => {
+      calls.push(`${config.method} ${config.url}`);
+      return {
+        data: config.url === "/api/auth/register"
+          ? { status: "registered", user: { id: "user-1", username: "legacy-user", displayName: null } }
+          : { accessToken: "new-access-token", tokenType: "Bearer", expiresIn: 300, user: { id: "user-1", username: "legacy-user", displayName: null } },
+        status: config.url === "/api/auth/register" ? 201 : 200,
+        statusText: "OK",
+        headers: {},
+        config,
+      };
+    };
+    session.setAuth({
+      accessToken: "existing-access-token",
+      tokenType: "Bearer",
+      expiresIn: 300,
+      user: { id: "existing-user" },
+    });
+    function RegisterButton() {
+      const auth = useAuth();
+      return <button onClick={() => void auth.register("new@example.test", "safe-password")}>Register</button>;
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthProvider><RegisterButton /></AuthProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Register" }));
+    await waitFor(() => expect(session.getAccessToken()).toBe("new-access-token"));
+    expect(calls).toEqual(["post /api/auth/register", "post /api/auth/login"]);
   });
   it("expires access tokens held in memory", () => {
     session.setSession({

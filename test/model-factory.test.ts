@@ -7,6 +7,7 @@ import type { RuntimeModelSnapshot } from '../src/llm-admin/runtime-model.js';
 const snapshot = (provider: string, model: string): RuntimeModelSnapshot => ({
   provider,
   model,
+  ...(provider === 'ollama' ? { ollamaUrl: 'http://127.0.0.1:11434' } : {}),
   apiKey: provider === 'ollama' ? undefined : 'test-secret',
   ollamaThink: false,
   maxOutputTokens: 256,

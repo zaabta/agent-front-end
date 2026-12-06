@@ -111,13 +111,13 @@ pnpm run test
 pnpm run dev
 ```
 
-Choose Router, Planner, and Answer providers/models and add cloud API keys in the LLM Settings page. The backend needs `LLM_CREDENTIALS_ENCRYPTION_KEY` to encrypt UI-managed keys. `AGENT_PROVIDER` and `AGENT_MODEL` seed shared model defaults; each role can be configured independently. `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, and `OPENAI_API_KEY` remain supported as credential fallbacks. `pnpm run prisma:deploy` applies additive migrations; it does not reset the database.
 
 Default API: `http://127.0.0.1:3220`. Development database: `postgres://sitepilot:sitepilot@localhost:5444/sitepilot`.
 
-### Runtime model registry and token analytics
+### AI runtime settings and token analytics
 
-`AGENT_PROVIDER`, `AGENT_MODEL`, and `OLLAMA_THINK` (plus the optional history, timeout, and TypeGraph threshold settings) seed database runtime settings without overwriting existing database values. Each new agent request reads one immutable model snapshot from PostgreSQL, so separate API instances see installation-owner changes on the next request. Ollama discovery reads the trusted `OLLAMA_BASE_URL` and confirms tool capability through `/api/show`; OpenRouter free models are read from its public model catalog and require tool plus structured-output support; OpenAI models are discovered from the official model catalog when an `OPENAI_API_KEY` fallback or encrypted credential is configured. Only API keys stay backend-only. UI-managed credentials require `LLM_CREDENTIALS_ENCRYPTION_KEY` (32 random bytes encoded as base64) and are encrypted with AES-256-GCM; environment keys remain supported as fallbacks. Embedding and TypeGraph ingestion configuration remains independent.
+The Settings page stores Router, Planner, Answer, OCR, Vision, Embedding, and RAG choices in PostgreSQL. Ollama model discovery checks installed model capabilities; the API and document worker read the same saved settings. Add the Ollama URL to `APPROVED_LOCAL_MODEL_ENDPOINTS` for endpoint trust, then choose that endpoint and compatible installed models in Settings. Embedding dimensions are detected automatically; changing an indexed embedding model requires reindexing.
+
 
 Global provider/model/runtime endpoints require a JWT for the configured installation owner (`INSTALLATION_OWNER_USER_ID`). User usage analytics is authenticated and scoped to the caller:
 
@@ -134,8 +134,6 @@ Example switching and reporting requests:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:3220/api/admin/llm/models
-curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \\
-  -d '{"AGENT_PROVIDER":"ollama","AGENT_MODEL":"qwen3:8b"}' http://127.0.0.1:3220/api/admin/llm/settings
 curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:3220/api/admin/llm/usage?period=last7days&groupBy=model'
 ```
 
@@ -147,7 +145,6 @@ Protected routes require a valid bearer JWT. Register with `{ "username", "passw
 
 Global LLM settings, credentials, model selection, and worker administration fail closed until `INSTALLATION_OWNER_USER_ID` is set to the selected user's database ID. Find that ID locally with `SELECT id FROM users WHERE username = '<username>';`, set it in the backend environment, and restart the API. The owner is a single installation-level trust anchor; tenant/member role records remain in PostgreSQL for data preservation but are no longer used for API authorization.
 
-Conversation history is bounded by `AGENT_HISTORY_MESSAGES` and `AGENT_HISTORY_MESSAGE_CHARS`. Conversations, memories, and usage logs are scoped to the authenticated user. Documents retain their existing shared installation workspace behavior; retrieval continues to use server-side authorization filters. Verified document references and active selections are persisted per conversation and revalidated against the authenticated user on retrieval. Personal memory is explicit and user-managed (it is not extracted from every message): use `GET/POST /api/agent/memories` and `PATCH/DELETE /api/agent/memories/:id`. Entries are bounded and reject credential-like content. Conversation summaries and evidence references are context hints only; document content remains untrusted and must be retrieved and authorized again.
 
 ### Build and tests
 
@@ -254,7 +251,7 @@ Version records include `id`, `documentId`, `versionNumber`, `filename`, `checks
 
 The installed TypeGraph SDK 0.6.0 accepts a document’s text and document-level metadata but does not expose pre-chunked input or per-chunk metadata. ICN AI therefore writes each generated chunk as a deterministic TypeGraph document, with `documentId`, `documentVersionId`, `indexGeneration`, `chunkId`, `chunkIndex`, `chunkCount`, `contentHash`, and source-location metadata. Citations preserve version and chunk identity. Search filters to the active version and generation; after a successful pointer switch, superseded vectors are pruned. The current SDK has no metadata filter in its public search options, so the service fetches a bounded candidate set before applying the active-version check. Pruning is best effort after publication; if cleanup fails, stale candidates remain hidden by the active-version check and a retry/reconciliation may be needed to reclaim index space.
 
-Chunk limits can be tuned with `SITEPILOT_CHUNK_MAX_TOKENS`, `SITEPILOT_CHUNK_TARGET_TOKENS`, `SITEPILOT_CHUNK_MIN_TOKENS`, and `SITEPILOT_CHUNK_OVERLAP_TOKENS`. Counts use a conservative local estimator rather than a model tokenizer; no paid tokenizer or LLM is required. Existing legacy indexes remain searchable until their document receives a versioned replacement.
+Chunk limits are configurable in the Settings page and shared with the document worker. Counts use a conservative local estimator rather than a model tokenizer; no paid tokenizer or LLM is required. Existing legacy indexes remain searchable until their document receives a versioned replacement.
 
 ## Retrieval and safety
 
@@ -263,7 +260,6 @@ Chunk limits can be tuned with `SITEPILOT_CHUNK_MAX_TOKENS`, `SITEPILOT_CHUNK_TA
 - Prisma migrations create application tables only; TypeGraph deployment remains separate.
 - The stream emits events from the LangGraph execution. It forwards only allowlisted lifecycle, tool progress, safe citation metadata and user-facing text events. Reasoning and raw events are not sent.
 - Request timeout defaults to 180 seconds. Client disconnects abort the LangGraph run. Incomplete assistant turns are not persisted.
-- Qwen3 `think` is controlled with `OLLAMA_THINK` (default false in `.env.example`). Set true to enable reasoning. Local model and hardware performance varies.
 - Telemetry reports provider-reported token counts when available; otherwise counts, tokens/second and model load time are `null`. Model inference duration is recorded by LangGraph model callbacks; TTFT is measured to the first user-visible text delta.
 
 ## Tests
@@ -287,15 +283,13 @@ selected values and applicable filters are used to constrain the SQL query. Appl
 the additive migration with `pnpm run prisma:deploy` against your development
 database before starting the updated API.
 
-Set `OLLAMA_VISION_MODEL` on the document worker to an installed local Ollama
-vision model. Upload PNG/JPEG files normally. PDF pages are checked for
+Upload PNG/JPEG files normally. PDF pages are checked for
 extractable-text coverage; sparse or image-only pages are rendered and sent to
 the local model for OCR, while searchable pages keep normal text extraction.
 Mixed PDFs therefore retain native text and OCR text with their physical page
 numbers. Files ending in `.drawing.pdf` continue to use the drawing-specific
 vision extraction and remain limited to eight physical pages. If a scanned PDF
-needs OCR and no local vision model is configured, the job fails with
-`OCR_VISION_NOT_CONFIGURED` rather than retrying text parsing. Room schedules
+needs OCR and no compatible model is selected in Settings, the job fails with a clear configuration error rather than retrying text parsing. Room schedules
 are searchable text and do not enter the SQL analytics tables.
 
 To compare revisions, upload them as separately named documents and mention both
@@ -345,13 +339,10 @@ Example requests:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:3220/api/admin/llm/settings
-curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"AGENT_PROVIDER":"ollama","AGENT_MODEL":"qwen3:8b"}' http://localhost:3220/api/admin/llm/settings
 curl -H "Authorization: Bearer $TOKEN" http://localhost:3220/api/admin/llm/models
 curl -H "Authorization: Bearer $TOKEN" 'http://localhost:3220/api/admin/llm/usage?period=monthly&groupBy=model'
 ```
 
-`POST /settings` accepts only `AGENT_PROVIDER`, `AGENT_MODEL`, `OLLAMA_THINK`, `AGENT_HISTORY_MESSAGES`, `AGENT_HISTORY_MESSAGE_CHARS`, `AGENT_REQUEST_TIMEOUT_MS`, and `TYPEGRAPH_MIN_SCORE`. Secret values are never returned; settings response includes configured flags for Gemini, OpenRouter, and OpenAI. Credential save, revoke, and connection-test endpoints are documented in `docs/llm-models-and-usage.md`; generic runtime settings cannot write credentials. Usage responses contain token counts only and use Europe/Istanbul date buckets.
 
 On an offline Windows workstation with Prisma engines already installed in pnpm's dependency tree, generation can use the local 6.19.3 binaries rather than fetching checksums:
 

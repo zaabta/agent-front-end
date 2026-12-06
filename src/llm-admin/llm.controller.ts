@@ -117,13 +117,13 @@ export class LlmController {
   }
   @Get('role-configurations')
   @InstallationOwnerOnly()
-  @ApiOperation({ summary: 'Get independent Router, Planner, and Answer model selections' })
+  @ApiOperation({ summary: 'Get independent Router, Planner, Answer, and RAG model selections' })
   roleConfigurations() {
     return this.service.roleConfigurations();
   }
   @Put('role-configurations/:role')
   @InstallationOwnerOnly()
-  @ApiOperation({ summary: 'Select a provider and model for Router, Planner, or Answer' })
+  @ApiOperation({ summary: 'Select a provider and model for Router, Planner, Answer, or RAG' })
   updateRoleConfiguration(
     @Param('role') role: string,
     @Body() body: { provider?: unknown; modelId?: unknown },

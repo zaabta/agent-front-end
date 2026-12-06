@@ -18,6 +18,12 @@ export class LlmAdminController {
   settings() {
     return this.service.settings();
   }
+  @Get('ocr-models')
+  @InstallationOwnerOnly()
+  @ApiOperation({ summary: 'Discover installed Ollama models with vision capability for document OCR' })
+  ocrModels() {
+    return this.service.ocrModels();
+  }
   @Post('settings')
   @InstallationOwnerOnly()
   @ApiOperation({ summary: 'Update allowlisted runtime settings' })

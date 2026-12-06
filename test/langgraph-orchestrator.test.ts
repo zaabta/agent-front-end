@@ -323,6 +323,60 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
   assert.match(answerPrompt, /requested file returned no relevant authorized evidence/);
 });
 
+test('planner discovers semantic members before forming an aggregate query', async () => {
+  const selected: string[] = [];
+  const prompts: string[] = [];
+  const plans = [
+    { operation: 'registered_tool', toolId: 'semantic_discover', args: {} },
+    { operation: 'registered_tool', toolId: 'semantic_discover', args: {} },
+    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: { measures: ['DailyReports.count'] } } },
+    { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } },
+  ];
+  const modelSet = models(
+    {},
+    { claims: [{ text: 'Query completed.', evidenceIds: ['semantic_query'] }] },
+    undefined,
+    undefined,
+    'workspace',
+    undefined,
+    false,
+    (messages) => { prompts.push(JSON.stringify(messages)); },
+  );
+  modelSet.planner = {
+    withStructuredOutput: () => ({ invoke: async (messages) => { prompts.push(JSON.stringify(messages)); return plans.shift(); } }),
+  } as PlannerModel;
+  modelSet.answer = {
+    withStructuredOutput: () => ({
+      invoke: async (messages) => {
+        const prompt = String((messages[1] as any)?.content ?? '');
+        const evidenceId = prompt.match(/"id":"([^"]+)"/)?.[1];
+        return { parsed: { claims: [{ text: 'Query completed.', evidenceIds: evidenceId ? [evidenceId] : [] }], missingInformation: [] } };
+      },
+    }),
+  } as AnswerModel;
+  const semanticAnalytics = {
+    discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.count', title: 'Daily report count', type: 'number' }] }] }),
+    query: async (query: unknown) => {
+      selected.push('semantic_query');
+      return { data: [], query, execution: { status: 'completed', latencyMs: 1 } };
+    },
+  };
+  const graph = createLangGraphOrchestrator({
+    typegraph: {} as any,
+    semanticAnalytics: semanticAnalytics as any,
+    onToolAudit: async () => {},
+    principal,
+    runtime,
+    models: modelSet,
+  });
+  const result = await graph.invoke({ message: 'How many daily reports are there?', history: [], signal: new AbortController().signal });
+  assert.deepEqual(selected, ['semantic_query']);
+  assert.deepEqual(result.toolsCalled, ['semantic_discover', 'semantic_query']);
+  assert.equal(prompts.length, 4);
+  assert.match(prompts[0]!, /semantic_discover first/);
+  assert.match(prompts[2]!, /DailyReports.count/);
+});
+
 test('router can drop stale structured context without changing authorization or history', async () => {
   let plannerPrompt = '';
   const graph = createLangGraphOrchestrator({

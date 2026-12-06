@@ -2,10 +2,10 @@ import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { config } from '../../config.js';
 import type { TypegraphService } from '../../typegraph/typegraph.service.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
 import type { BackendTools } from '../tools/backend-tools.js';
+import type { SemanticAnalyticsService } from '../semantic/semantic-analytics.service.js';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
@@ -176,6 +176,9 @@ export function createLangGraphOrchestrator(deps: {
   resolveDocumentClassifications?: (ids: string[], tenantId: string) => Promise<Map<string, string>>;
   onPrivacyMetrics?: (metrics: ReturnType<ReturnType<typeof createPrivacyGateway>['snapshotMetrics']>) => Promise<void> | void;
   backendTools?: BackendTools;
+  semanticAnalytics?: SemanticAnalyticsService;
+  capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
+  onToolAudit?: (action: string, details: Record<string, unknown>) => Promise<void> | void;
   executionContext?: { conversationId: string; logicalRequestId: string };
   runtime: { router: RuntimeModelSnapshot; planner: RuntimeModelSnapshot; answer: RuntimeModelSnapshot };
   progress?: GraphProgress;
@@ -260,7 +263,7 @@ export function createLangGraphOrchestrator(deps: {
     let plan = state.plan ?? { operation: 'respond' as const };
     let selections = plannedToolSelections(plan, state.message);
     const reusableToolResults: ToolResult[] = state.contextRelevant
-      ? state.toolEvidence.map((item) => ({
+      ? state.toolEvidence.filter((item) => item.toolId !== 'semantic_discover').map((item) => ({
           name: item.toolId,
           kind: 'tool' as const,
           capturedAt: item.capturedAt,
@@ -287,7 +290,8 @@ export function createLangGraphOrchestrator(deps: {
       recoveryUsed = true;
       selections = plannedToolSelections(plan, state.message);
     }
-    if (!selections.length) {
+    if (!selections.length && (plan.operation === 'clarify' || state.route !== 'workspace' ||
+      (plan.evidenceAssessment?.status === 'sufficient' && reusableToolResults.length > 0))) {
       console.info(JSON.stringify({
         event: 'agent_tool_execution_termination',
         requestId: state.requestId,
@@ -310,10 +314,12 @@ export function createLangGraphOrchestrator(deps: {
       };
     }
     const toolResults: ToolResult[] = [...reusableToolResults];
+    const discoveryResults: ToolResult[] = [];
     const toolsCalled: string[] = [];
     const sourceLimitations: string[] = [];
     let answerStrategy: string | undefined;
     let executionAttempts = 0;
+    let planningAttempts = 0;
     const attemptedToolCalls = new Set<string>();
     const callKey = (selection: { id: string; args: unknown }) => {
       const args = selection.args && typeof selection.args === 'object' && !Array.isArray(selection.args)
@@ -321,6 +327,37 @@ export function createLangGraphOrchestrator(deps: {
         : selection.args;
       return `${selection.id}:${JSON.stringify(args)}`;
     };
+    const replanWithEvidence = async () => {
+      if (planningAttempts >= 5 || state.signal.aborted) return [];
+      planningAttempts++;
+      const reassessment = await planner({
+        ...state,
+        llmCalls,
+        toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence([...toolResults, ...discoveryResults])],
+        pendingToolCall: null,
+        recoveryContext: {
+          category: 'EVIDENCE_REASSESSMENT',
+          retrySafe: false,
+          attemptedCalls: [...attemptedToolCalls].slice(-5),
+          availableStrategies: state.catalog.map(({ id }) => id),
+          remainingExecutionAttempts: Math.max(0, 5 - executionAttempts),
+        },
+      } as PlannerState);
+      plan = reassessment.plan;
+      llmCalls = reassessment.llmCalls;
+      const answerBearingResults = [...toolResults, ...discoveryResults].filter((result) => {
+        if (result.name === 'semantic_discover') return false;
+        if (result.kind === 'documents') return Boolean((result.result as { hits?: unknown[] })?.hits?.length);
+        return true;
+      });
+      if (plan.evidenceAssessment?.status === 'sufficient' && answerBearingResults.length) return [];
+      if (plan.operation === 'clarify') return [];
+      const next = plannedToolSelections(plan, state.message).filter((selection) => !attemptedToolCalls.has(callKey(selection)));
+      if (next.length || planningAttempts >= 5) return next;
+      return replanWithEvidence();
+    };
+    if (!selections.length && state.route === 'workspace' && plan.operation !== 'clarify')
+      selections.push(...await replanWithEvidence());
     for (let selectionIndex = 0; selectionIndex < selections.length; selectionIndex++) {
       const originalSelection = selections[selectionIndex]!;
       const selection = state.pendingToolCall?.toolId === originalSelection.id
@@ -338,8 +375,12 @@ export function createLangGraphOrchestrator(deps: {
           selectedToolId: selection.id,
           reason: 'identical_invocation_already_attempted',
         }));
+        selections.splice(selectionIndex);
+        selectionIndex--;
+        selections.push(...await replanWithEvidence());
         continue;
       }
+      if (executionAttempts >= 5) break;
       attemptedToolCalls.add(invocationKey);
       let result: Awaited<ReturnType<typeof toolRegistry.execute>>;
       executionAttempts++;
@@ -351,10 +392,11 @@ export function createLangGraphOrchestrator(deps: {
           requestId: state.requestId,
           invocationId: randomUUID(),
           previousSelection: state.previousSelection,
-          maxContextChars: state.runtime.answer.maxContextChars ?? config.answerMaxContextChars,
+          maxContextChars: state.runtime.answer.maxContextChars!,
           catalog: state.catalog,
           backendTools: state.backendTools,
           progress: state.progress,
+          audit: deps.onToolAudit,
           restore: (value, schema) => privacy.restoreForTool(value, schema),
         });
       } catch (error) {
@@ -369,7 +411,7 @@ export function createLangGraphOrchestrator(deps: {
           const recovery = await planner({
             ...state,
             llmCalls,
-            toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence(toolResults)],
+            toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence([...toolResults, ...discoveryResults])],
             recoveryContext: { category, failedToolId: originalSelection.id, retrySafe },
           } as PlannerState);
           llmCalls = recovery.llmCalls;
@@ -415,11 +457,13 @@ export function createLangGraphOrchestrator(deps: {
           sourceLimitations,
           answerStrategy,
           llmCalls: state.llmCalls + (result.status === 'invalid' ? 1 : 0),
-          toolEvidence: cacheableToolEvidence(toolResults),
+          toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
         };
       }
-      toolResults.push(result.result);
+      if (selection.id === 'semantic_discover') discoveryResults.push(result.result);
+      else toolResults.push(result.result);
       toolsCalled.push(result.result.name);
+      selections.splice(selectionIndex + 1);
       const documentSearchData = result.result.kind === 'documents'
         ? result.result.result as { hits?: unknown[]; diagnostics?: { candidateDocumentCount?: number }; documentLocations?: Array<{ documentId: string }> }
         : undefined;
@@ -515,6 +559,7 @@ export function createLangGraphOrchestrator(deps: {
         }
         plan = recovery.plan;
       }
+      selections.push(...await replanWithEvidence());
     }
     console.info(JSON.stringify({
       event: 'agent_tool_execution_complete',
@@ -522,7 +567,17 @@ export function createLangGraphOrchestrator(deps: {
       route: state.route,
       selectedToolIds: selections.map((item) => item.id),
       executedToolIds: toolsCalled,
-      terminationReason: toolResults.length ? 'tools_executed' : 'no_tool_evidence',
+      terminationReason: plan.operation === 'clarify'
+        ? 'essential_clarification'
+        : plan.evidenceAssessment?.status === 'sufficient' && toolResults.length
+          ? 'evidence_sufficient'
+          : executionAttempts >= 5
+            ? 'execution_limit'
+            : planningAttempts >= 5
+              ? 'planning_limit'
+              : discoveryResults.length && !toolResults.length
+                ? 'discovery_only'
+                : 'evidence_incomplete',
       documentHitCount: toolResults
         .filter((result) => result.kind === 'documents')
         .reduce((count, result) => count + (Array.isArray((result.result as any)?.hits) ? (result.result as any).hits.length : 0), 0),
@@ -533,7 +588,7 @@ export function createLangGraphOrchestrator(deps: {
       answerStrategy,
       sourceLimitations,
       pendingToolCall: null,
-      toolEvidence: cacheableToolEvidence(toolResults),
+      toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
       plan,
       llmCalls,
     };

@@ -13,6 +13,7 @@ import type { CachedToolEvidence, ToolCatalogEntry } from '../tools/tool-registr
 import { AgentRequestFailure } from './provider-errors.js';
 import { CustomToolError } from '../tools/custom-http-tool.js';
 import type { PrivacyGateway } from '../../privacy/privacy-gateway.js';
+import { invokeStructuredOutput } from './structured-output.js';
 
 const planStepSchema = z.object({
   operation: z.enum(['retrieve', 'registered_tool']),
@@ -120,10 +121,20 @@ export function createPlannerNode(deps: {
       input,
       ...(output ? { output } : {}),
     }));
+    const semanticCatalogValues = (state.toolEvidence ?? [])
+      .filter((item) => item.toolId === 'semantic_discover')
+      .flatMap((item) => {
+        const domains = (item.data as { domains?: Array<{ name?: unknown; measures?: Array<Record<string, unknown>>; dimensions?: Array<Record<string, unknown>>; segments?: Array<Record<string, unknown>> }> } | null)?.domains ?? [];
+        return domains.flatMap((domain) => [domain.name, ...(domain.measures ?? []), ...(domain.dimensions ?? []), ...(domain.segments ?? [])]
+          .flatMap((member) => typeof member === 'string' ? [member] : member && typeof member === 'object'
+            ? [(member as Record<string, unknown>).name, (member as Record<string, unknown>).title, (member as Record<string, unknown>).type, (member as Record<string, unknown>).description].filter((value): value is string => typeof value === 'string')
+            : []));
+      });
     deps.privacy.allowValues([
       ...state.catalog.map((tool) => tool.id),
       ...(state.toolEvidence ?? []).map((item) => item.toolId),
       ...(state.pendingToolCall?.toolId ? [state.pendingToolCall.toolId] : []),
+      ...semanticCatalogValues,
     ]);
     const selection = state.previousSelection ?? null;
     const previousContext = state.previousContext ?? {};
@@ -165,23 +176,18 @@ export function createPlannerNode(deps: {
       { ...(method ? { method } : {}), strict: false, includeRaw: true },
     );
     const startedAt = performance.now();
-    let candidate: unknown;
+    let validated: { parsed: AgentPlan; raw: unknown; attempts: number };
     try {
-      const rawOutput: any = await deps.privacy.invoke(
-        model,
-        [
-          new SystemMessage(PLANNER_SYSTEM_PROMPT),
-          new HumanMessage(prompt),
-        ],
-        { signal: state.signal },
-        'planner',
-        state.runtime.planner,
-      );
-      candidate = rawOutput?.parsed ?? rawOutput;
+      validated = await invokeStructuredOutput({
+        node: 'planner', schemaName: 'planSchema', schema: planSchema,
+        runtime: state.runtime.planner, requestId: state.requestId,
+        messages: [new SystemMessage(PLANNER_SYSTEM_PROMPT), new HumanMessage(prompt)],
+        invoke: (messages) => deps.privacy.invoke(model, messages, { signal: state.signal }, 'planner', state.runtime.planner),
+      });
       await deps.onUsage?.({
         requestId: state.requestId,
         role: 'PLANNER',
-        usage: normalizeUsage(rawOutput?.raw?.usage_metadata),
+        usage: normalizeUsage((validated.raw as any)?.raw?.usage_metadata),
         latencyMs: performance.now() - startedAt,
         status: 'success',
       });
@@ -195,22 +201,15 @@ export function createPlannerNode(deps: {
       });
       throw error;
     }
-    const parsed = planSchema.safeParse(candidate);
-    const plan = parsed.success
-      ? parsed.data
-      : {
-          operation: 'clarify' as const,
-          reply: 'I could not safely select an available capability. Please clarify your request.',
-        };
+    const plan = validated.parsed;
     await deps.onDiagnostic?.({
       requestId: state.requestId,
       tenantId: state.principal.tenantId,
       availableToolIds: state.catalog.map((tool) => tool.id),
       selectedOperation: plan.operation,
       ...(plan.operation === 'registered_tool' && plan.toolId ? { selectedToolId: plan.toolId } : {}),
-      schemaValidationOutcome: parsed.success ? 'valid' : 'invalid',
+      schemaValidationOutcome: 'valid',
     });
-    if (!parsed.success) throw new AgentRequestFailure('INVALID_MODEL_OUTPUT');
     const selectedToolIds =
       plan.operation === 'registered_tool'
         ? [plan.toolId]
@@ -229,6 +228,6 @@ export function createPlannerNode(deps: {
       status: 'completed',
       message: 'Evidence plan ready',
     });
-    return { plan, llmCalls: state.llmCalls + 1 };
+    return { plan, llmCalls: state.llmCalls + validated.attempts };
   };
 }

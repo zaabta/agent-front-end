@@ -48,7 +48,6 @@ export function extractableTextCoverage(text: string, width: number, height: num
   return Math.min(1, meaningfulChars / Math.max(1, expectedChars));
 }
 
-const DEFAULT_OCR_CONFIGURATION = parseOcrConfiguration(DOCUMENT_EXTRACTION_DEFAULTS);
 
 function nonWhitespaceChars(text: string) {
   return [...text.matchAll(/[\p{L}\p{N}]/gu)].length;
@@ -274,10 +273,10 @@ export async function parseDocument(
   if (!SUPPORTED_EXTENSIONS.includes(extension as (typeof SUPPORTED_EXTENSIONS)[number]))
     throw new BadRequestException('UNSUPPORTED_FILE_TYPE');
   if (isDrawing(filename)) {
-    const drawing = await parseDrawing(filename, buffer, signal, onProgress, configuredOcr ?? DEFAULT_OCR_CONFIGURATION);
+    const drawing = await parseDrawing(filename, buffer, signal, onProgress, configuredOcr ?? parseOcrConfiguration(DOCUMENT_EXTRACTION_DEFAULTS));
     return { extension, ...drawing };
   }
-  const ocr = configuredOcr ?? DEFAULT_OCR_CONFIGURATION;
+  const ocr = configuredOcr ?? parseOcrConfiguration(DOCUMENT_EXTRACTION_DEFAULTS);
   if (['.png', '.jpg', '.jpeg'].includes(extension)) {
     const imageExtension = extension === '.png' ? '.png' : '.jpeg';
     if (!matchesDrawingImage(imageExtension, buffer)) throw new BadRequestException('INVALID_DOCUMENT_IMAGE');

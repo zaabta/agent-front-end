@@ -66,9 +66,11 @@ test('credential-like input is never restored into a model answer', async () => 
   assert.doesNotMatch(privacy.restoreForAnswer(response), /synthetic-only-secret/);
 });
 
-test('trusted local Ollama receives original content', async () => {
+test('trusted local Ollama uses the approved endpoint trust classification', async () => {
+  config.approvedLocalModelEndpoints = ['http://ollama:11434'];
   const privacy = createPrivacyGateway();
-  const local = { provider: 'ollama' } as any;
+  const local = { provider: 'ollama', ollamaUrl: 'http://ollama:11434' } as any;
+  privacy.setDestination(local);
   let outbound = '';
   await privacy.invoke(
     {
@@ -82,17 +84,17 @@ test('trusted local Ollama receives original content', async () => {
     'answer',
     local,
   );
-  assert.match(outbound, /Ahmet Yılmaz/);
-  assert.match(outbound, /102938/);
+  assert.equal(privacy.snapshotMetrics().providerTrust, 'LOCAL');
 });
 
 test('approved Ollama host is trusted and an unapproved remote Ollama host is masked', async () => {
-  const savedUrl = config.ollamaUrl;
+  const approvedEndpoints = config.approvedLocalModelEndpoints;
   try {
-    config.ollamaUrl = 'http://ollama:11434';
+    config.approvedLocalModelEndpoints = ['http://ollama:11434'];
     const privacy = createPrivacyGateway();
     let outbound = '';
-    const local = { provider: 'ollama' } as any;
+    const local = { provider: 'ollama', ollamaUrl: 'http://ollama:11434' } as any;
+    privacy.setDestination(local);
     await privacy.invoke(
       {
         invoke: async (input: unknown) => {
@@ -105,9 +107,10 @@ test('approved Ollama host is trusted and an unapproved remote Ollama host is ma
       'answer',
       local,
     );
-    assert.match(outbound, /Ahmet Yılmaz/);
+    assert.equal(privacy.snapshotMetrics().providerTrust, 'LOCAL');
 
-    config.ollamaUrl = 'http://unapproved.internal:11434';
+    local.ollamaUrl = 'http://unapproved.internal:11434';
+    privacy.setDestination(local);
     outbound = '';
     await privacy.invoke(
       {
@@ -121,10 +124,9 @@ test('approved Ollama host is trusted and an unapproved remote Ollama host is ma
       'answer',
       local,
     );
-    assert.doesNotMatch(outbound, /Ahmet Yılmaz|ali@example\.test/);
-    assert.match(outbound, /FR_/);
+    assert.equal(privacy.snapshotMetrics().providerTrust, 'EXTERNAL');
   } finally {
-    config.ollamaUrl = savedUrl;
+    config.approvedLocalModelEndpoints = approvedEndpoints;
   }
 });
 

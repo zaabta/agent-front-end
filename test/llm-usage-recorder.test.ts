@@ -6,9 +6,11 @@ import {
   modelForRole,
   modelRequestTimeoutMs,
   resolveRuntimeModel,
+  resolveRuntimeRagModel,
   resolveRuntimeModels,
 } from '../src/llm-admin/runtime-model.js';
 import { langGraphModelOptions } from '../src/agent/graph/model-factory.js';
+import { config } from '../src/config.js';
 
 function setup() {
   const rows: any[] = [];
@@ -192,8 +194,41 @@ test('runtime resolver selects router, planner, and answer models independently 
   assert.equal(legacy.answer.model, 'shared');
 });
 
+test('RAG runtime resolver supports a configured cloud model and legacy local settings', async (t) => {
+  const previousKey = process.env.OPENAI_API_KEY;
+  const previousEndpoints = config.approvedLocalModelEndpoints;
+  config.approvedLocalModelEndpoints = [...previousEndpoints, 'http://127.0.0.1:11434'];
+  process.env.OPENAI_API_KEY = 'test-rag-key';
+  t.after(() => {
+    config.approvedLocalModelEndpoints = previousEndpoints;
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  });
+  const values: any = {
+    RAG_PROVIDER: 'openai', RAG_MODEL: 'gpt-4.1-mini', AGENT_REQUEST_TIMEOUT_MS: '45000',
+  };
+  const prisma: any = {
+    runtimeSetting: { findMany: async () => Object.entries(values).map(([key, value]) => ({ key, value })) },
+    registeredModel: { findUnique: async () => ({ enabled: true, available: true, compatible: false, capabilities: { completion: true } }) },
+  };
+  const cloud = await resolveRuntimeRagModel(prisma);
+  assert.equal(cloud.provider, 'openai');
+  assert.equal(cloud.model, 'gpt-4.1-mini');
+  assert.equal(cloud.apiKey, 'test-rag-key');
+  assert.equal(cloud.role, 'RAG');
+  values.RAG_PROVIDER = undefined;
+  values.RAG_MODEL = 'qwen3:8b';
+  values.OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
+  const legacyLocal = await resolveRuntimeRagModel(prisma);
+  assert.equal(legacyLocal.provider, 'ollama');
+  assert.equal(legacyLocal.model, 'qwen3:8b');
+  assert.equal(legacyLocal.ollamaUrl, 'http://127.0.0.1:11434');
+});
+
 test('runtime registry carries per-model temperature capabilities into both LangGraph roles', async () => {
   const values: any = {
+    ROUTER_PROVIDER: 'openai',
+    ROUTER_MODEL: 'gpt-4o',
     PLANNER_PROVIDER: 'openai',
     PLANNER_MODEL: 'gpt-6-luna',
     ANSWER_PROVIDER: 'openai',

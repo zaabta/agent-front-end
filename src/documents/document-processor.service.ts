@@ -2,6 +2,7 @@ import { HttpException, Inject, Injectable, Logger, OnModuleDestroy, OnModuleIni
 import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import { createHash } from 'node:crypto';
 import { config } from '../config.js';
+import { readRuntimeSettings } from '../llm-admin/runtime-settings.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TypegraphService, type TypegraphIngestProgress } from '../typegraph/typegraph.service.js';
 import { parseDocument } from './parser.js';
@@ -110,6 +111,7 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
 
   private async process(job: Job<ProcessDocumentJob>) {
     const data = job.data;
+    const runtimeSettings = await readRuntimeSettings(this.prisma);
     const attempt = job.attemptsMade + 1;
     const owned = await this.prisma.appDocument.findFirst({
       where: { id: data.documentId, tenantId: data.tenantId },
@@ -249,10 +251,7 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
       }
     };
     const parseAbort = new AbortController();
-    const extractionSettingsRows = await this.prisma.runtimeSetting.findMany({
-      where: { key: { in: Object.keys(DOCUMENT_EXTRACTION_DEFAULTS) } },
-    });
-    const ocrSettings = parseOcrConfiguration(Object.fromEntries(extractionSettingsRows.map(({ key, value }) => [key, value])));
+    const ocrSettings = parseOcrConfiguration(runtimeSettings);
     let parseCancelled = false;
     const parseCancellationPoll = setInterval(() => {
       void cancelled()
@@ -318,6 +317,12 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
         ...(data.versionId ? { documentVersionId: data.versionId } : {}),
       },
       parsed.structuredCells,
+      {
+        maxTokens: Number(runtimeSettings.SITEPILOT_CHUNK_MAX_TOKENS),
+        targetTokens: Number(runtimeSettings.SITEPILOT_CHUNK_TARGET_TOKENS),
+        minTokens: Number(runtimeSettings.SITEPILOT_CHUNK_MIN_TOKENS),
+        overlapTokens: Number(runtimeSettings.SITEPILOT_CHUNK_OVERLAP_TOKENS),
+      },
     );
     await this.finishStage(job, 'smart_chunking', attempt, chunks.length, chunks.length, 'chunks');
     if (data.versionId)
@@ -327,8 +332,8 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
           indexedChunkCount: chunks.length,
           chunkingStrategy: 'structure-aware',
           chunkerVersion: CHUNKER_VERSION,
-          embeddingModel: `ollama/${config.embedModel}`,
-          embeddingDimensions: config.embedDimensions,
+          embeddingModel: `ollama/${runtimeSettings.EMBEDDING_MODEL}`,
+          embeddingDimensions: Number(runtimeSettings.EMBEDDING_DIMENSIONS),
         },
       });
     if (await cancelled()) {
@@ -471,7 +476,7 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
         ingestAbort.signal,
         data.tenantId,
         data.userId,
-        config.typegraphGraphExtraction,
+        runtimeSettings.TYPEGRAPH_GRAPH_EXTRACTION === 'true',
         reportIndexProgress,
         chunks,
       );
@@ -683,8 +688,8 @@ export class DocumentProcessorService implements OnModuleInit, OnModuleDestroy {
       extractionModes,
       ocrAttemptedPageCount: extractionPages.filter((page) => page.ocrAttempted).length,
       indexedChunkCount: chunks.length,
-      embeddingModel: `ollama/${config.embedModel}`,
-      embeddingDimensions: config.embedDimensions,
+      embeddingModel: `ollama/${runtimeSettings.EMBEDDING_MODEL}`,
+      embeddingDimensions: Number(runtimeSettings.EMBEDDING_DIMENSIONS),
       typegraphStatus: indexed.result.status,
       typegraphIndexedCount: indexed.result.total,
       published: completedCount > 0,

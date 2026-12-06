@@ -11,6 +11,7 @@ import { structuredOutputMethod } from '../../llm-admin/model-capabilities.js';
 import type { AnswerModel, GraphProgress, GraphUsage } from './graph-model-types.js';
 import type { ToolCatalogEntry } from '../tools/tool-registry.js';
 import type { PrivacyGateway } from '../../privacy/privacy-gateway.js';
+import { invokeStructuredOutput } from './structured-output.js';
 
 export type AnswerProviderState = {
   route: 'conversation' | 'workspace';
@@ -50,26 +51,20 @@ async function generateUserFacingMessage(
       strict: false,
       includeRaw: true,
     });
-    const result: any = await deps.privacy.invoke(
-      model,
-      [
-        new SystemMessage(ANSWER_SYSTEM_PROMPT),
-        new HumanMessage(prompt),
-      ],
-      { signal: state.signal },
-      'clarification',
-      state.runtime.answer,
-    );
-    if (!result?.parsed || !schema.safeParse(result.parsed).success)
-      throw new Error('ANSWER_MESSAGE_INVALID');
+    const result = await invokeStructuredOutput({
+      node: 'answer', schemaName: 'answerMessageSchema', schema,
+      runtime: state.runtime.answer, requestId: state.requestId,
+      messages: [new SystemMessage(ANSWER_SYSTEM_PROMPT), new HumanMessage(prompt)],
+      invoke: (messages) => deps.privacy.invoke(model, messages, { signal: state.signal }, 'clarification', state.runtime.answer),
+    });
     await deps.onUsage?.({
       requestId: state.requestId,
       role: 'ANSWER',
-      usage: normalizeUsage(result.raw?.usage_metadata),
+      usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
       latencyMs: performance.now() - startedAt,
       status: 'success',
     });
-    return { text: result.parsed.reply, llmCalls: 1 };
+    return { text: result.parsed.reply, llmCalls: result.attempts };
   } catch (error) {
     await deps.onUsage?.({
       requestId: state.requestId,
@@ -188,19 +183,16 @@ export function createAnswerProvider(deps: {
     );
     const startedAt = performance.now();
     try {
-      const result: any = await deps.privacy.invoke(
-        model,
-        [new SystemMessage(promptStrategy.system), new HumanMessage(prompt)],
-        { signal: state.signal },
-        'answer',
-        state.runtime.answer,
-      );
-      if (!result?.parsed || !claimSchema.safeParse(result.parsed).success)
-        throw new Error('ANSWER_GENERATION_INVALID');
+      const result = await invokeStructuredOutput({
+        node: 'answer', schemaName: 'claimSchema', schema: claimSchema,
+        runtime: state.runtime.answer, requestId: state.requestId,
+        messages: [new SystemMessage(promptStrategy.system), new HumanMessage(prompt)],
+        invoke: (messages) => deps.privacy.invoke(model, messages, { signal: state.signal }, 'answer', state.runtime.answer),
+      });
       await deps.onUsage?.({
         requestId: state.requestId,
         role: 'ANSWER',
-        usage: normalizeUsage(result.raw?.usage_metadata),
+        usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
         latencyMs: performance.now() - startedAt,
         status: 'success',
       });
@@ -212,7 +204,7 @@ export function createAnswerProvider(deps: {
       return {
         claims: result.parsed.claims,
         missingInformation: result.parsed.missingInformation,
-        llmCalls: state.llmCalls + 1,
+        llmCalls: state.llmCalls + result.attempts,
         outcome: 'success' as const,
       };
     } catch (error) {
@@ -220,7 +212,6 @@ export function createAnswerProvider(deps: {
       console.error('[AnswerProvider] FAILED', {
         name: err.name,
         code: (error as any)?.code,
-        message: err.message,
         provider: state.runtime.answer.provider,
         model: state.runtime.answer.model,
         requestId: state.requestId,

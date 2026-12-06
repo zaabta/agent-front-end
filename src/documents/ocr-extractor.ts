@@ -1,10 +1,9 @@
 import { BadRequestException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { config } from '../config.js';
 import { currentUsageContext, persistUsage } from '../llm-admin/usage-recorder.js';
-import { modelEndpoint } from '../llm-admin/runtime-model.js';
 import { requireTrustedProviderEndpoint } from '../privacy/privacy-policies.js';
 import type { OcrConfiguration } from './extraction-config.js';
+import { assertInstalledOcrModel } from './ocr-models.js';
 
 type OllamaChatResponse = {
   model?: string;
@@ -51,8 +50,7 @@ export function extractImageText(image: Uint8Array, settings: OcrConfiguration, 
 
 async function extractImageTextRequest(image: Uint8Array, settings: OcrConfiguration, signal?: AbortSignal) {
   if (!settings.enabled) throw new BadRequestException('DOCUMENT_OCR_DISABLED');
-  const endpoint = modelEndpoint('ollama');
-  if (!endpoint) throw new BadRequestException('DOCUMENT_OCR_IMAGE_INVALID');
+  const endpoint = settings.ollamaUrl;
   try { requireTrustedProviderEndpoint('ollama', endpoint); }
   catch { throw new BadRequestException('DOCUMENT_OCR_REQUIRES_APPROVED_LOCAL_OLLAMA'); }
   if (image.byteLength > 12 * 1024 * 1024) throw new BadRequestException('DOCUMENT_OCR_IMAGE_INVALID');
@@ -63,6 +61,7 @@ async function extractImageTextRequest(image: Uint8Array, settings: OcrConfigura
   let failure: unknown;
   let status: 'success' | 'failed' = 'success';
   try {
+    await assertInstalledOcrModel(endpoint, settings.model);
     const timeout = AbortSignal.timeout(settings.timeoutMs);
     let response: Response;
     try {
@@ -75,7 +74,7 @@ async function extractImageTextRequest(image: Uint8Array, settings: OcrConfigura
           model: settings.model,
           stream: false,
           think: false,
-          options: { temperature: 0, num_predict: settings.maxOutputTokens },
+          options: { num_ctx: settings.contextWindow, num_predict: settings.maxOutputTokens, temperature: settings.temperature },
           messages: [{
             role: 'user',
             images: [Buffer.from(image.buffer, image.byteOffset, image.byteLength).toString('base64')],

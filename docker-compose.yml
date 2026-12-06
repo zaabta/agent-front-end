@@ -45,7 +45,7 @@ services:
       API_HOST: 0.0.0.0
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       REDIS_URL: redis://redis:6379
-      OLLAMA_BASE_URL: http://ollama:11434
+      APPROVED_LOCAL_MODEL_ENDPOINTS: http://ollama:11434,${APPROVED_LOCAL_MODEL_ENDPOINTS:-}
       UPLOAD_DIR: /app/.sitepilot-data/uploads
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
       MCP_OAUTH_ISSUER_URL: ${MCP_OAUTH_ISSUER_URL:-}
@@ -79,7 +79,7 @@ services:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       REDIS_URL: redis://redis:6379
-      OLLAMA_BASE_URL: http://ollama:11434
+      APPROVED_LOCAL_MODEL_ENDPOINTS: http://ollama:11434,${APPROVED_LOCAL_MODEL_ENDPOINTS:-}
       UPLOAD_DIR: /app/.sitepilot-data/uploads
     volumes:
       - sitepilot_uploads:/app/.sitepilot-data/uploads

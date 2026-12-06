@@ -7,6 +7,7 @@ import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AuthService } from '../src/auth/auth.service.js';
 import { config } from '../src/config.js';
+import { DOCUMENT_EXTRACTION_DEFAULTS } from '../src/documents/extraction-config.js';
 import { DocumentsController } from '../src/documents/documents.controller.js';
 import { DocumentsService } from '../src/documents/documents.service.js';
 import { DocumentStorageService } from '../src/documents/document-storage.service.js';
@@ -21,10 +22,18 @@ const png = Buffer.from(
 );
 
 test('standalone images use OCR while drawing PDFs keep OCR and visual evidence separate', async (t) => {
-  const saved = process.env.OLLAMA_VISION_MODEL;
-  process.env.OLLAMA_VISION_MODEL = 'fixture-vision';
+  const savedVision = DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_VISION_MODEL;
+  const savedOcr = DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_OCR_MODEL;
+  const savedUrl = DOCUMENT_EXTRACTION_DEFAULTS.OLLAMA_BASE_URL;
+  const testUrl = 'http://127.0.0.1:11434';
+  config.approvedLocalModelEndpoints = [...new Set([...config.approvedLocalModelEndpoints, testUrl])];
+  DOCUMENT_EXTRACTION_DEFAULTS.OLLAMA_BASE_URL = testUrl;
+  DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_OCR_MODEL = 'glm-ocr:latest';
+  DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_VISION_MODEL = 'fixture-vision';
   let requests = 0;
   t.mock.method(globalThis, 'fetch', async (_url: URL, init?: RequestInit) => {
+    if (String(_url).endsWith('/api/tags')) return Response.json({ models: [{ name: 'glm-ocr:latest' }, { name: 'fixture-vision' }] });
+    if (String(_url).endsWith('/api/show')) return Response.json({ capabilities: ['completion', 'vision'] });
     const body = JSON.parse(String(init?.body));
     const rendered = Buffer.from(body.messages[0].images[0], 'base64');
     assert.equal(rendered.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
@@ -70,8 +79,9 @@ test('standalone images use OCR while drawing PDFs keep OCR and visual evidence 
     await assert.rejects(parseDocument('invalid.png', Buffer.from('bad')), /INVALID_DOCUMENT_IMAGE/);
     assert.equal(requests, 4);
   } finally {
-    if (saved === undefined) delete process.env.OLLAMA_VISION_MODEL;
-    else process.env.OLLAMA_VISION_MODEL = saved;
+    DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_VISION_MODEL = savedVision;
+    DOCUMENT_EXTRACTION_DEFAULTS.DOCUMENT_OCR_MODEL = savedOcr;
+    DOCUMENT_EXTRACTION_DEFAULTS.OLLAMA_BASE_URL = savedUrl;
   }
 });
 
@@ -87,6 +97,7 @@ test('authenticated multipart upload validates drawing files and queues the orig
       create: async ({ data }: any) =>
         rows.set(data.id, { ...data, createdAt: new Date(), updatedAt: new Date() }),
       findFirst: async ({ where }: any) => rows.get(where.id) ?? null,
+      findMany: async () => [],
       count: async () => rows.size,
     },
     appDocumentVersion: { findFirst: async () => null, create: async () => undefined },

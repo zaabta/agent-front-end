@@ -7,10 +7,11 @@ import { AgentService } from './agent.service.js';
 import { ConversationContextService } from './conversation/conversation-context.service.js';
 import { UserMemoryService } from './conversation/user-memory.service.js';
 import { CustomToolsController } from './custom-tools.controller.js';
+import { SemanticAnalyticsService } from './semantic/semantic-analytics.service.js';
 @Module({
   imports: [DocumentsModule, TypegraphModule],
   controllers: [AgentController, CustomToolsController],
-  providers: [AgentService, BackendTools, ConversationContextService, UserMemoryService],
+  providers: [AgentService, BackendTools, ConversationContextService, UserMemoryService, SemanticAnalyticsService],
   exports: [BackendTools],
 })
 export class AgentModule {}

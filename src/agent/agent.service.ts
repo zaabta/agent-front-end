@@ -4,6 +4,7 @@ import { Inject, Injectable, NotFoundException, OnModuleDestroy, Optional } from
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TypegraphService } from '../typegraph/typegraph.service.js';
 import { config } from '../config.js';
+import { readRuntimeSettings } from '../llm-admin/runtime-settings.js';
 import { StructuredDataService } from '../documents/structured-data.service.js';
 import type { AuthPrincipal } from '../auth/auth.types.js';
 import { readTenantTrace } from './graph/trace-diagnostics.js';
@@ -20,6 +21,8 @@ import type { PendingToolCall } from './graph/langgraph-orchestrator.js';
 import type { CachedToolEvidence } from './tools/tool-registry.js';
 import type { Prisma } from '@prisma/client';
 import { loadPrivacyPolicyConfig } from '../privacy/privacy-policies.js';
+import { SemanticAnalyticsService } from './semantic/semantic-analytics.service.js';
+import { LLM_ROLE } from '../llm-admin/llm-admin.constants.js';
 
 export interface VerifiedSource {
   citationId: string;
@@ -79,6 +82,7 @@ export class AgentService implements OnModuleDestroy {
     @Optional() @Inject(BackendTools) private readonly backendTools?: BackendTools,
     @Optional() @Inject(ConversationContextService) conversationContext?: ConversationContextService,
     @Optional() @Inject(UserMemoryService) userMemory?: UserMemoryService,
+    @Optional() @Inject(SemanticAnalyticsService) private readonly semanticAnalytics?: SemanticAnalyticsService,
   ) {
     this.typegraph = typegraph;
     this.structuredData = structuredData;
@@ -254,11 +258,17 @@ export class AgentService implements OnModuleDestroy {
     return this.askLangGraph(message, conversationId, principal, runtime);
   }
 
+  async test(message: string, capabilities: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, principal: AuthPrincipal) {
+    const runtime = await resolveRuntimeModels(this.prisma);
+    return this.askLangGraph(message, undefined, principal, runtime, capabilities);
+  }
+
   protected async createGraph(
     principal: AuthPrincipal,
     runtime: RuntimeModelInput,
     progress?: (event: string, data: Record<string, unknown>) => Promise<void> | void,
     requestContext?: { conversationId: string; logicalRequestId: string },
+    capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
   ) {
     const privacyPolicyConfig = await loadPrivacyPolicyConfig(this.prisma, principal.tenantId);
     return createLangGraphOrchestrator({
@@ -274,6 +284,11 @@ export class AgentService implements OnModuleDestroy {
         data: { tenantId: principal.tenantId, userId: principal.userId, action: 'AI_PRIVACY_DECISION', details: metrics as Prisma.InputJsonValue },
       }).then(() => undefined),
       backendTools: this.backendTools,
+      semanticAnalytics: config.semanticDatabaseUrl ? this.semanticAnalytics : undefined,
+      capabilities,
+      onToolAudit: (action, details) => this.prisma.auditLog.create({
+        data: { tenantId: principal.tenantId, userId: principal.userId, action, details: details as Prisma.InputJsonValue },
+      }).then(() => undefined),
       executionContext: requestContext,
       runtime: {
         router: modelForRole(runtime, 'ROUTER'),
@@ -316,9 +331,7 @@ export class AgentService implements OnModuleDestroy {
     const run = this.activeRuns.create(principal);
     const overallDeadlineMs = Math.min(
       600_000,
-      (runtime.router.requestTimeoutMs ?? config.agentTimeoutMs) +
-        (runtime.planner.requestTimeoutMs ?? config.agentTimeoutMs) +
-        (runtime.answer.maxStreamDurationMs ?? config.answerStreamMaxDurationMs),
+      runtime.router.requestTimeoutMs! + runtime.planner.requestTimeoutMs! + runtime.answer.maxStreamDurationMs!,
     );
     const runSignal = AbortSignal.any([
       abortSignal,
@@ -381,6 +394,7 @@ export class AgentService implements OnModuleDestroy {
     conversationId: string | undefined,
     principal: AuthPrincipal,
     runtime: RuntimeModelInput,
+    capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
   ) {
     const startedAt = performance.now();
     const turn = await this.beginTurn(message, conversationId, principal);
@@ -389,7 +403,7 @@ export class AgentService implements OnModuleDestroy {
       graph = await this.createGraph(principal, runtime, undefined, {
       conversationId: turn.conversationId,
       logicalRequestId: turn.assistantMessageId,
-      });
+      }, capabilities);
       const final = await graph.invoke({
         message,
         history: turn.prompt.slice(0, -1),
@@ -402,7 +416,7 @@ export class AgentService implements OnModuleDestroy {
           entities: turn.contextEntities ?? [],
           sources: (turn.evidenceRefs ?? []).map(({ documentId, filename, sourceRef }) => ({ documentId, filename, sourceRef })),
         },
-        signal: AbortSignal.timeout(config.agentTimeoutMs),
+        signal: AbortSignal.timeout(modelForRole(runtime, LLM_ROLE.ANSWER).requestTimeoutMs ?? 180000),
       });
       await this.saveAssistant(
         turn.conversationId,
@@ -622,6 +636,7 @@ export class AgentService implements OnModuleDestroy {
     pendingToolCall: PendingToolCall | null;
     toolEvidence: CachedToolEvidence[];
   }> {
+    const runtimeSettings = await readRuntimeSettings(this.prisma);
     const conversation = conversationId
       ? await this.prisma.conversation.findFirst({
           where: {
@@ -652,7 +667,7 @@ export class AgentService implements OnModuleDestroy {
       // Reverse chronological order must put assistant before user on that tie,
       // so reversing the bounded page restores the actual dialogue order.
       orderBy: [{ createdAt: 'desc' }, { role: 'asc' }, { id: 'desc' }],
-      take: config.conversationHistoryMessages,
+      take: Number(runtimeSettings.AGENT_HISTORY_MESSAGES),
       select: { role: true, content: true, structuredSelection: true },
     });
     const [, assistantMessage] = await this.prisma.$transaction([
@@ -675,7 +690,7 @@ export class AgentService implements OnModuleDestroy {
       .reverse()
       .map((item) => ({
         role: item.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-        content: item.content.slice(0, config.conversationHistoryChars),
+        content: item.content.slice(0, Number(runtimeSettings.AGENT_HISTORY_MESSAGE_CHARS)),
       }));
     prompt.push({ role: 'user', content: message });
     const storedSelection = context
@@ -732,9 +747,13 @@ export class AgentService implements OnModuleDestroy {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
       const evidence = item as Record<string, unknown>;
       const capturedAt = typeof evidence.capturedAt === 'string' ? Date.parse(evidence.capturedAt) : NaN;
+      const semanticTool = Boolean(config.semanticDatabaseUrl) &&
+        typeof evidence.toolId === 'string' &&
+        ['semantic_discover', 'semantic_query', 'semantic_explain'].includes(evidence.toolId);
       if (
         typeof evidence.toolId !== 'string' ||
-        !/^custom_[a-z0-9_-]{1,64}$/.test(evidence.toolId) ||
+        (!/^custom_[a-z0-9_-]{1,64}$/.test(evidence.toolId) && !semanticTool) ||
+        (semanticTool && evidence.classification !== 'AGGREGATE') ||
         !Number.isInteger(evidence.version) ||
         (evidence.version as number) < 1 ||
         !Number.isFinite(capturedAt) ||
@@ -865,7 +884,8 @@ export class AgentService implements OnModuleDestroy {
 
   private async reconcileStaleTurns(conversationIds: string[]) {
     if (!conversationIds.length) return;
-    const staleBefore = new Date(Date.now() - config.agentTimeoutMs - 10_000);
+    const runtime = await readRuntimeSettings(this.prisma);
+    const staleBefore = new Date(Date.now() - Number(runtime.AGENT_REQUEST_TIMEOUT_MS) - 10_000);
     await this.prisma.message.updateMany({
       where: {
         conversationId: { in: conversationIds },

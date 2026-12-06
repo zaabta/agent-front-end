@@ -22,12 +22,12 @@ export function typegraphConfig(
     embedding: embeddings,
     searchEmbedding: embeddings,
     llm: ollamaTypegraphLlm,
-    ...(config.typegraphRerank ? { reranker: localOllamaReranker } : {}),
+    reranker: localOllamaReranker,
     buckets: {
       documents: {
         name: 'SitePilot Documents',
         graph: 'public',
-        graphExtraction: config.typegraphGraphExtraction,
+        graphExtraction: false,
         indexDefaults: { chunkSize: 1000, chunkOverlap: 150 },
       },
     },

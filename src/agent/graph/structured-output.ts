@@ -1,0 +1,87 @@
+import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
+import type { z } from 'zod';
+import { AgentRequestFailure } from './provider-errors.js';
+import { SystemMessage } from '@langchain/core/messages';
+
+function diagnostic(value: unknown) {
+  const output = value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+  const parsed = output?.parsed;
+  const raw = output?.raw && typeof output.raw === 'object' ? output.raw as Record<string, unknown> : undefined;
+  const content = raw?.content;
+  return {
+    outputType: value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value,
+    parsedType: parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed,
+    parsedKeys: parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? Object.keys(parsed).filter((key) => /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key)).slice(0, 16)
+      : [],
+    rawContentLength: typeof content === 'string' ? content.length : null,
+    rawContentType: typeof content,
+  };
+}
+
+function validationIssues(error: z.ZodError) {
+  return error.issues.slice(0, 12).map(({ path, code }) => ({
+    path: path.map((part) => typeof part === 'number' ? '[]' : typeof part === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(part) ? part : '*').join('.'),
+    code,
+  }));
+}
+
+function parserFailure(error: unknown) {
+  const value = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  return ['OutputParserException', 'ZodError'].includes(String(value.name)) || value.code === 'OUTPUT_PARSING_FAILURE';
+}
+
+/** Retry only a schema/parser failure once, using the same configured model and masked invocation path. */
+export async function invokeStructuredOutput<T>(options: {
+  node: 'router' | 'planner' | 'answer';
+  schemaName: string;
+  schema: z.ZodType<T>;
+  runtime: RuntimeModelSnapshot;
+  requestId: string;
+  invoke: (messages: unknown[]) => Promise<unknown>;
+  messages: unknown[];
+}): Promise<{ parsed: T; raw: unknown; attempts: number }> {
+  let messages = options.messages;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let output: unknown;
+    try {
+      output = await options.invoke(messages);
+    } catch (error) {
+      log(options, attempt, parserFailure(error) ? 'parser_error' : 'invocation_error', {
+        errorName: error instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,60}$/.test(error.name) ? error.name : 'Error',
+        errorCode: error && typeof error === 'object' && typeof (error as Record<string, unknown>).code === 'string'
+          && /^[A-Z0-9_]{1,60}$/.test(String((error as Record<string, unknown>).code))
+          ? String((error as Record<string, unknown>).code)
+          : null,
+        ...diagnostic(undefined),
+      });
+      if (attempt === 1 && parserFailure(error)) {
+        messages = [...messages, new SystemMessage(`Your previous response did not match ${options.schemaName}. Return a corrected response matching the required structured schema. Do not add explanations.`)];
+        continue;
+      }
+      throw error;
+    }
+    const candidate = (output as { parsed?: unknown } | null)?.parsed ?? output;
+    const result = options.schema.safeParse(candidate);
+    if (result.success) return { parsed: result.data, raw: output, attempts: attempt };
+    const issues = validationIssues(result.error);
+    log(options, attempt, 'validation_error', { validationIssues: issues, ...diagnostic(output) });
+    if (attempt === 2) throw new AgentRequestFailure('INVALID_MODEL_OUTPUT', { requestId: options.requestId });
+    messages = [...messages, new SystemMessage(`Your previous response failed validation for ${options.schemaName}. Validation issues: ${JSON.stringify(issues)}. Return a corrected response matching the required structured schema. Do not add explanations.`)];
+  }
+  throw new AgentRequestFailure('INVALID_MODEL_OUTPUT', { requestId: options.requestId });
+}
+
+function log(options: Pick<Parameters<typeof invokeStructuredOutput>[0], 'node' | 'schemaName' | 'runtime' | 'requestId'>, attempt: number, failure: string, details: Record<string, unknown>) {
+  console.error(JSON.stringify({
+    event: 'langgraph_structured_output_invalid',
+    node: options.node,
+    requestId: options.requestId,
+    provider: options.runtime.provider,
+    model: options.runtime.model,
+    expectedSchema: options.schemaName,
+    attempt,
+    failure,
+    ...details,
+  }));
+}

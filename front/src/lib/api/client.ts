@@ -651,6 +651,11 @@ export const api = {
     const { data } = await http.get("/api/admin/llm/settings", { signal });
     return llmRuntimeSettingsSchema.parse(data);
   },
+  async llmOcrModels(signal?: AbortSignal) {
+    requireBase();
+    const { data } = await http.get("/api/admin/llm/ocr-models", { signal });
+    return z.array(z.string()).parse(data);
+  },
   async updateLlmRuntimeSettings(settings: Record<string, string>) {
     requireBase();
     const { data } = await http.post("/api/admin/llm/settings", settings);
@@ -734,7 +739,7 @@ export const api = {
     return privacyDocumentClassificationSchema.parse(data);
   },
   async setLlmRoleConfiguration(
-    role: "planner" | "answer",
+    role: "router" | "planner" | "answer" | "rag",
     provider: string,
     modelId: string,
   ) {
@@ -1014,6 +1019,14 @@ export const api = {
       citations,
       result.data.evidenceReferences,
     );
+  },
+
+  async testAgent(message: string, capabilities: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, signal?: AbortSignal) {
+    requireBase();
+    const { data } = await http.post("/api/agent/test", { message, capabilities }, { signal });
+    const result = agentAnswerSchema.safeParse(data);
+    if (!result.success) throw new ApiError(`Agent test response does not match the ${appConfig.name} API contract.`);
+    return result.data;
   },
   async sendMessage(_id: string, _content: string): Promise<AgentMessage> {
     throw new ApiError("Use the Agent streaming endpoint.");

@@ -101,17 +101,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSigningIn(true);
       try {
         if (restoreInFlight) await restoreInFlight;
-        const { data } = await http.post<AuthResponse>(
+        await http.post(
           "/api/auth/register",
           { email, password, ...(displayName ? { displayName } : {}) },
           { withCredentials: true },
         );
-        acceptAuth(data, email);
+        await signIn(email, password);
       } finally {
         setSigningIn(false);
       }
     },
-    [],
+    [signIn],
   );
   const signOut = useCallback(() => {
     void http

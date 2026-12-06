@@ -10,6 +10,7 @@ import { AgentId, typegraphInit, type QueryChunkResult, type typegraphInstance }
 import type { IndexProgressEvent } from '@typegraph-ai/sdk';
 import { Pool } from 'pg';
 import { config } from '../config.js';
+import { readRuntimeSettings } from '../llm-admin/runtime-settings.js';
 import { APP_DOCUMENT_STATUS, READY_OR_QUEUED_VERSION_STATUSES } from '../documents/documents.constants.js';
 import { EmbeddingsService } from './embeddings.service.js';
 import { typegraphConfig } from './typegraph.config.js';
@@ -20,6 +21,9 @@ import { repairFilenameEncoding } from '../documents/display-name.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { randomUUID } from 'node:crypto';
 import { runWithUsageContext } from '../llm-admin/usage-recorder.js';
+import { createPrivacyGateway } from '../privacy/privacy-gateway.js';
+import { loadPrivacyPolicyConfig, resolveProviderTrust } from '../privacy/privacy-policies.js';
+import { modelEndpoint, resolveRuntimeRagModel } from '../llm-admin/runtime-model.js';
 
 export interface DocumentSearchHit {
   content: string;
@@ -58,6 +62,7 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TypegraphService.name);
   private readonly pool = new Pool({ connectionString: config.databaseUrl });
   private readonly clients = new Map<string, Promise<typegraphInstance>>();
+  private readonly clientEmbedders = new WeakMap<typegraphInstance, EmbeddingsService>();
 
   constructor(
     @Inject(EmbeddingsService) private readonly embeddings: EmbeddingsService,
@@ -68,6 +73,8 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleInit(): Promise<void> {
+    const runtime = await readRuntimeSettings(this.prisma);
+    if (!runtime.EMBEDDING_MODEL || !runtime.EMBEDDING_DIMENSIONS) return;
     try {
       await this.clientFor(config.tenantId);
     } catch (cause) {
@@ -84,16 +91,38 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
     await this.pool.end();
   }
 
+  async providerTrust() {
+    const runtime = await readRuntimeSettings(this.prisma);
+    const provider = runtime.RAG_PROVIDER || 'ollama';
+    return resolveProviderTrust(provider, modelEndpoint(provider, runtime.OLLAMA_BASE_URL));
+  }
+
+  private async ragUsageContext(tenantId: string, userId: string | undefined, logicalRequestId: string) {
+    const runtime = await resolveRuntimeRagModel(this.prisma);
+    const privacy = createPrivacyGateway(await loadPrivacyPolicyConfig(this.prisma, tenantId), tenantId);
+    privacy.setDestination(runtime);
+    return {
+      tenantId,
+      userId,
+      logicalRequestId,
+      runtime,
+      privacyInvoke: (model: any, input: unknown, options: unknown, snapshot: typeof runtime) =>
+        privacy.invoke(model, input, options, 'prompt', snapshot),
+    };
+  }
+
   async ingestDocument(
     document: { id: string; name: string; content: string; metadata: Record<string, unknown> },
     abortSignal?: AbortSignal,
     tenantId = config.tenantId,
     userId?: string,
-    graphExtraction = config.typegraphGraphExtraction,
+    graphExtraction?: boolean,
     onProgress?: (event: TypegraphIngestProgress) => void,
     chunks?: SmartChunk[],
   ) {
     const startedAt = performance.now();
+    const runtime = await readRuntimeSettings(this.prisma);
+    const useRagModel = graphExtraction ?? runtime.TYPEGRAPH_GRAPH_EXTRACTION === 'true';
     const client = await this.clientFor(tenantId);
     const inputs = chunks?.length
       ? chunks.map((chunk) => ({
@@ -109,15 +138,13 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
           },
         }))
       : document;
+    const usageContext = useRagModel
+      ? await this.ragUsageContext(tenantId, userId, document.id)
+      : { tenantId, userId, logicalRequestId: document.id, runtime: { provider: 'ollama', model: runtime.RAG_MODEL, ollamaThink: runtime.OLLAMA_THINK === 'true' } };
     const measured = await runWithUsageContext(
-      {
-        tenantId,
-        userId,
-        logicalRequestId: document.id,
-        runtime: { provider: 'ollama', model: config.model, ollamaThink: config.ollamaThink },
-      },
+      usageContext,
       () =>
-        this.embeddings.measure(
+        this.embeddingsFor(client).measure(
           () =>
             client.document.ingest(inputs, {
               bucketId: 'documents',
@@ -127,7 +154,7 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
               deduplicateBy: ['id'],
               ...(chunks?.length ? { chunkSize: 2400, chunkOverlap: 0 } : {}),
               abortSignal,
-              graphExtraction,
+              graphExtraction: graphExtraction ?? runtime.TYPEGRAPH_GRAPH_EXTRACTION === 'true',
               ...(onProgress
                 ? {
                     onProgress: (event) => {
@@ -307,7 +334,7 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
     tenantId = config.tenantId,
     userId?: string,
     abortSignal?: AbortSignal,
-    minScore = config.typegraphMinScore,
+    minScore?: number,
     offset = 0,
     maxHits = Math.min(Math.max(limit, 1), 8),
     allowedDocumentIds?: string[],
@@ -324,6 +351,13 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
     };
   }> {
     const startedAt = performance.now();
+    const runtime = await readRuntimeSettings(this.prisma);
+    minScore ??= Number(runtime.TYPEGRAPH_MIN_SCORE);
+    const graphExtraction = runtime.TYPEGRAPH_GRAPH_EXTRACTION === 'true';
+    const rerank = runtime.TYPEGRAPH_RERANK === 'true';
+    const usageContext = rerank
+      ? await this.ragUsageContext(tenantId, userId, randomUUID())
+      : { tenantId, userId, logicalRequestId: randomUUID(), runtime: { provider: 'ollama', model: runtime.RAG_MODEL, ollamaThink: runtime.OLLAMA_THINK === 'true' } };
     const client = await this.clientFor(tenantId);
     const candidateLimit = Math.min(Math.max(limit * 8, 16), 64);
     const activeScopes = await this.activeVersionScopes(tenantId);
@@ -354,22 +388,17 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
       };
     }
     const measured = await runWithUsageContext(
-      {
-        tenantId,
-        userId,
-        logicalRequestId: randomUUID(),
-        runtime: { provider: 'ollama', model: config.model, ollamaThink: config.ollamaThink },
-      },
+      usageContext,
       () =>
-        this.embeddings.measure(
+        this.embeddingsFor(client).measure(
           () =>
             client.search(query, {
               buckets: ['documents'],
-              resources: config.typegraphGraphExtraction ? ['documents', 'entities', 'facts'] : ['documents'],
+              resources: graphExtraction ? ['documents', 'entities', 'facts'] : ['documents'],
               weights: {
                 semantic: 1,
                 bm25: 1,
-                graph: config.typegraphGraphExtraction ? 0.5 : false,
+                graph: graphExtraction ? 0.5 : false,
                 recency: false,
               },
               fusion: { method: 'rrf', k: 60 },
@@ -377,7 +406,7 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
               // Permit graph evidence only when it reinforces an already-authorized
               // indexed chunk, whose candidates were filtered before ranking.
               graphReinforcement: 'only',
-              ...(config.typegraphRerank ? { rerank: { topK: candidateLimit } } : {}),
+              ...(rerank ? { rerank: { topK: candidateLimit } } : {}),
               limit: candidateLimit,
               offset: Math.max(0, Math.trunc(offset)),
               // TypeGraph SDK 0.6 supports documentIds filtering before semantic,
@@ -809,18 +838,30 @@ export class TypegraphService implements OnModuleInit, OnModuleDestroy {
     return { agentId: AgentId('sitepilot-agent'), ...(userId ? { userId } : {}) };
   }
 
+  private embeddingsFor(client: typegraphInstance) {
+    return this.clientEmbedders.get(client) ?? this.embeddings;
+  }
+
   private async clientFor(tenantId: string): Promise<typegraphInstance> {
     if (!tenantId || tenantId.length > 200)
       throw new ServiceUnavailableException('TYPEGRAPH_TENANT_REQUIRED');
-    let client = this.clients.get(tenantId);
+    const runtime = await readRuntimeSettings(this.prisma);
+    if (!runtime.EMBEDDING_MODEL || !runtime.EMBEDDING_DIMENSIONS || !runtime.OLLAMA_BASE_URL)
+      throw new ServiceUnavailableException('EMBEDDING_MODEL_NOT_CONFIGURED');
+    const clientKey = `${tenantId}:${runtime.OLLAMA_BASE_URL}:${runtime.EMBEDDING_MODEL}:${runtime.EMBEDDING_DIMENSIONS}`;
+    let client = this.clients.get(clientKey);
     if (client) {
-      this.clients.delete(tenantId);
-      this.clients.set(tenantId, client);
+      this.clients.delete(clientKey);
+      this.clients.set(clientKey, client);
     }
     if (!client) {
-      client = typegraphInit(typegraphConfig(this.pool, this.embeddings, tenantId));
-      this.clients.set(tenantId, client);
-      client.catch(() => this.clients.delete(tenantId));
+      const embeddings = new EmbeddingsService();
+      embeddings.setPrisma(this.prisma);
+      embeddings.setRuntime(runtime);
+      client = typegraphInit(typegraphConfig(this.pool, embeddings, tenantId));
+      client.then((instance) => this.clientEmbedders.set(instance, embeddings));
+      this.clients.set(clientKey, client);
+      client.catch(() => this.clients.delete(clientKey));
       if (this.clients.size > TypegraphService.maxTenantClients) {
         const oldest = [...this.clients.keys()].find((id) => id !== config.tenantId);
         if (oldest) this.clients.delete(oldest);

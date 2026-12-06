@@ -5,6 +5,7 @@ import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
 import type { GraphProgress, GraphUsage, RouterModel } from './graph-model-types.js';
 import { structuredOutputMethod } from '../../llm-admin/model-capabilities.js';
+import { invokeStructuredOutput } from './structured-output.js';
 import { boundedConversationContext } from './retrieval-policy.js';
 import { createLangGraphModel } from './model-factory.js';
 import { normalizeUsage } from './graph-usage.js';
@@ -91,6 +92,7 @@ export function createSemanticRouter(deps: {
           event: 'semantic_router_failure',
           requestId: state.requestId,
           phase,
+          expectedSchema: 'routeSchema',
           provider: state.runtime.router.provider,
           model: state.runtime.router.model,
           errorName,
@@ -205,25 +207,16 @@ export function createSemanticRouter(deps: {
       );
       modelStartedAt = performance.now();
       modelInvocationStarted = true;
-      const rawOutput: any = await phase('model-invocation', () =>
-        deps.privacy.invoke(
-          structuredModel,
-          [
-            new SystemMessage(ROUTER_SYSTEM_PROMPT),
-            new HumanMessage(prompt),
-          ],
-          { signal: state.signal },
-          'router',
-          state.runtime.router,
+      const validated = await phase('model-invocation', () => invokeStructuredOutput({
+        node: 'router', schemaName: 'routeSchema', schema: routeSchema,
+        runtime: state.runtime.router, requestId: state.requestId,
+        messages: [new SystemMessage(ROUTER_SYSTEM_PROMPT), new HumanMessage(prompt)],
+        invoke: (messages) => deps.privacy.invoke(
+          structuredModel, messages, { signal: state.signal }, 'router', state.runtime.router,
         ),
-      );
-      const parsed = await phase('response-validation', () => {
-        const result = routeSchema.safeParse(rawOutput?.parsed ?? rawOutput);
-        if (!result.success) throw new AgentRequestFailure('INVALID_MODEL_OUTPUT');
-        return result;
-      });
+      }));
       usageAttempted = true;
-      await reportUsage('success', modelStartedAt, undefined, normalizeUsage(rawOutput?.raw?.usage_metadata));
+      await reportUsage('success', modelStartedAt, undefined, normalizeUsage((validated.raw as any)?.raw?.usage_metadata));
       await phase('progress-completion', () =>
         state.progress?.('stage', {
           stage: 'routing',
@@ -232,13 +225,13 @@ export function createSemanticRouter(deps: {
         }),
       );
       return {
-        route: parsed.data.route,
-        contextRelevant: parsed.data.contextRelevant,
-        previousContext: parsed.data.contextRelevant ? state.previousContext : undefined,
-        previousSelection: parsed.data.contextRelevant ? state.previousSelection : undefined,
-        toolEvidence: parsed.data.contextRelevant ? availableToolEvidence : [],
+        route: validated.parsed.route,
+        contextRelevant: validated.parsed.contextRelevant,
+        previousContext: validated.parsed.contextRelevant ? state.previousContext : undefined,
+        previousSelection: validated.parsed.contextRelevant ? state.previousSelection : undefined,
+        toolEvidence: validated.parsed.contextRelevant ? availableToolEvidence : [],
         catalog,
-        llmCalls: state.llmCalls + 1,
+        llmCalls: state.llmCalls + validated.attempts,
       };
     } catch (error) {
       if (modelInvocationStarted && !usageAttempted) {

@@ -42,7 +42,6 @@ The example is illustrative. `stagePercent`, unit totals, speed, remaining units
 
 Each `progressDetails.stages[]` item contains a durable `id`, `stage`, `status`, `attempt`, `startedAt`, `finishedAt`, `elapsedMs`, nullable `stagePercent` and counters, optional unit/speed/remaining data, and a sanitized `failureCode`. Upload bytes are only confirmed once the request body reaches the backend; the browser owns live transfer progress. Indexing counters and ETA are available when TypeGraph/embedding callbacks expose totals.
 
-PDF ingestion reports `parsing` while it measures per-page extractable-text coverage. Pages below the text-coverage threshold report `pdf_rendering` and `vision_extraction` with page counters when `OLLAMA_VISION_MODEL` is configured; searchable pages retain native text without OCR. OCR configuration and model errors are terminal failures rather than queue retries. Successful OCR text keeps its physical `Page N` marker and flows through the same Smart Chunking and TypeGraph indexing stages as searchable PDF text.
 
 ## SSE
 

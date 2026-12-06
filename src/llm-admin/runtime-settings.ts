@@ -1,0 +1,41 @@
+import type { PrismaService } from '../prisma/prisma.service.js';
+
+export const RUNTIME_SETTING_DEFAULTS: Record<string, string> = {
+  OLLAMA_BASE_URL: '',
+  OLLAMA_THINK: 'false',
+  AGENT_REQUEST_TIMEOUT_MS: '180000',
+  AGENT_HISTORY_MESSAGES: '10',
+  AGENT_HISTORY_MESSAGE_CHARS: '3000',
+  PLANNER_MAX_OUTPUT_TOKENS: '',
+  ANSWER_MAX_OUTPUT_TOKENS: '',
+  ANSWER_MAX_CONTEXT_CHARS: '12000',
+  ANSWER_STREAM_MAX_DURATION_MS: '360000',
+  TYPEGRAPH_MIN_SCORE: '0.32',
+  TYPEGRAPH_RERANK: 'false',
+  TYPEGRAPH_GRAPH_EXTRACTION: 'false',
+  AGENT_RETRIEVAL_QUERY_LANGUAGE: 'auto',
+  SITEPILOT_CHUNK_MAX_TOKENS: '480',
+  SITEPILOT_CHUNK_TARGET_TOKENS: '360',
+  SITEPILOT_CHUNK_MIN_TOKENS: '80',
+  SITEPILOT_CHUNK_OVERLAP_TOKENS: '40',
+  DOCUMENT_OCR_ENABLED: 'true',
+  DOCUMENT_OCR_MODEL: '',
+  DOCUMENT_OCR_TIMEOUT_MS: '120000',
+  DOCUMENT_OCR_CONCURRENCY: '1',
+  DOCUMENT_OCR_CONTEXT_WINDOW: '8192',
+  DOCUMENT_OCR_MAX_OUTPUT_TOKENS: '2048',
+  DOCUMENT_OCR_TEMPERATURE: '0',
+  DOCUMENT_VISION_MODEL: '',
+  DOCUMENT_PDF_RENDER_DPI: '300',
+  DOCUMENT_PDF_NATIVE_MIN_CHARS: '80',
+  DOCUMENT_PDF_NATIVE_MIN_COVERAGE: '0.16',
+  DOCUMENT_PDF_IMAGE_COVERAGE_THRESHOLD: '0.2',
+  EMBEDDING_MODEL: '',
+  EMBEDDING_DIMENSIONS: '',
+  RAG_MODEL: '',
+};
+
+export async function readRuntimeSettings(prisma: PrismaService): Promise<Record<string, string>> {
+  const rows = prisma.runtimeSetting?.findMany ? await prisma.runtimeSetting.findMany() : [];
+  return { ...RUNTIME_SETTING_DEFAULTS, ...Object.fromEntries(rows.map(({ key, value }) => [key, value])) };
+}

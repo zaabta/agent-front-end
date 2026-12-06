@@ -1,8 +1,9 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Embedder, EmbedInput } from '@typegraph-ai/sdk';
-import { config } from '../config.js';
+import { PrismaService } from '../prisma/prisma.service.js';
 import { requireTrustedProviderEndpoint } from '../privacy/privacy-policies.js';
+import { readRuntimeSettings } from '../llm-admin/runtime-settings.js';
 
 interface OllamaEmbedResponse {
   embeddings?: unknown;
@@ -14,8 +15,12 @@ export interface EmbeddingBatchProgress {
 
 @Injectable()
 export class EmbeddingsService implements Embedder, OnModuleDestroy {
-  readonly name = `ollama/${config.embedModel}`;
-  readonly dimensions = config.embedDimensions;
+  private prisma?: PrismaService;
+  private runtime?: Record<string, string>;
+  setPrisma(prisma: PrismaService) { this.prisma = prisma; }
+  setRuntime(runtime: Record<string, string>) { this.runtime = runtime; }
+  get name() { return `ollama/${this.runtime?.EMBEDDING_MODEL ?? ''}`; }
+  get dimensions() { return Number(this.runtime?.EMBEDDING_DIMENSIONS); }
   readonly maxBatchSize = 32;
   readonly supportsAsymmetric = false;
   private readonly logger = new Logger(EmbeddingsService.name);
@@ -62,7 +67,7 @@ export class EmbeddingsService implements Embedder, OnModuleDestroy {
     const signal = abortSignal ?? this.requestTiming.getStore()?.abortSignal;
     try {
       if (!Number.isInteger(this.dimensions) || this.dimensions < 1) {
-        throw new Error(`Invalid OLLAMA_EMBED_DIMENSIONS: ${this.dimensions}`);
+        throw new Error(`Invalid EMBEDDING_DIMENSIONS: ${this.dimensions}`);
       }
       if (texts.length === 0) return [];
 
@@ -83,20 +88,25 @@ export class EmbeddingsService implements Embedder, OnModuleDestroy {
   }
 
   private async embedBatch(texts: string[], abortSignal?: AbortSignal): Promise<number[][]> {
-    const endpoint = `${config.ollamaUrl.replace(/\/+$/, '')}/api/embed`;
-    requireTrustedProviderEndpoint('ollama', config.ollamaUrl);
+    if (!this.runtime) {
+      if (!this.prisma) throw new Error('EMBEDDING_RUNTIME_SETTINGS_UNAVAILABLE');
+      this.runtime = await readRuntimeSettings(this.prisma);
+    }
+    const { OLLAMA_BASE_URL: baseUrl, EMBEDDING_MODEL: model } = this.runtime;
+    const endpoint = `${baseUrl.replace(/\/+$/, '')}/api/embed`;
+    requireTrustedProviderEndpoint('ollama', baseUrl);
     let response: Response;
     try {
       response = await fetch(endpoint, {
         method: 'POST',
         redirect: 'error',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: config.embedModel, input: texts }),
+        body: JSON.stringify({ model, input: texts }),
         signal: abortSignal,
       });
     } catch (cause) {
       this.logger.error(`Ollama embedding request failed at ${endpoint}`);
-      throw new Error(`LOCAL_EMBEDDING_PROVIDER_UNAVAILABLE: ${config.embedModel}`, { cause });
+      throw new Error(`LOCAL_EMBEDDING_PROVIDER_UNAVAILABLE: ${model}`, { cause });
     }
 
     if (!response.ok) {

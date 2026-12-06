@@ -36,7 +36,7 @@ services:
       API_HOST: 0.0.0.0
       DATABASE_URL: postgres://audit:audit-test-only@db:5432/sitepilot_audit
       REDIS_URL: redis://redis:6379
-      OLLAMA_BASE_URL: http://ollama:11434
+      APPROVED_LOCAL_MODEL_ENDPOINTS: http://ollama:11434,${APPROVED_LOCAL_MODEL_ENDPOINTS:-}
     ports: ['127.0.0.1:3320:3220']
     volumes: [audit_uploads:/app/.sitepilot-data/uploads]
     depends_on:

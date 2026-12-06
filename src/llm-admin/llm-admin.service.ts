@@ -17,8 +17,10 @@ import {
 } from '../privacy/privacy.constants.js';
 import { LLM_PROVIDER, LLM_ROLES } from './llm-admin.constants.js';
 import { LLM_PROVIDERS, PROVIDER_DESCRIPTORS, supportsOpenAITools, type ProviderDescriptor, type ProviderId } from './provider-registry.js';
-import { modelEndpoint } from './runtime-model.js';
-import { DOCUMENT_EXTRACTION_DEFAULTS, parseOcrConfiguration } from '../documents/extraction-config.js';
+import { isRagModelCompatible, modelEndpoint } from './runtime-model.js';
+import { parseOcrConfiguration } from '../documents/extraction-config.js';
+import { discoverOllamaModels, installedOcrModels } from '../documents/ocr-models.js';
+import { RUNTIME_SETTING_DEFAULTS } from './runtime-settings.js';
 import {
   invalidatePrivacyPolicyCache,
   loadPrivacyPolicyConfig,
@@ -32,18 +34,15 @@ import {
 } from '../privacy/privacy-policies.js';
 
 const defaults: Record<string, string> = {
-  AGENT_PROVIDER: config.modelProvider,
-  AGENT_MODEL: config.model,
-  OLLAMA_THINK: String(config.ollamaThink),
-  AGENT_HISTORY_MESSAGES: String(config.conversationHistoryMessages),
-  AGENT_HISTORY_MESSAGE_CHARS: String(config.conversationHistoryChars),
-  AGENT_REQUEST_TIMEOUT_MS: String(config.agentTimeoutMs),
-  PLANNER_MAX_OUTPUT_TOKENS: '',
-  ANSWER_MAX_OUTPUT_TOKENS: '',
-  ANSWER_MAX_CONTEXT_CHARS: String(config.answerMaxContextChars),
-  ANSWER_STREAM_MAX_DURATION_MS: String(config.answerStreamMaxDurationMs),
-  TYPEGRAPH_MIN_SCORE: String(config.typegraphMinScore),
-  ...DOCUMENT_EXTRACTION_DEFAULTS,
+  ...RUNTIME_SETTING_DEFAULTS,
+  AGENT_PROVIDER: '',
+  AGENT_MODEL: '',
+  ROUTER_PROVIDER: '',
+  ROUTER_MODEL: '',
+  PLANNER_PROVIDER: '',
+  PLANNER_MODEL: '',
+  ANSWER_PROVIDER: '',
+  ANSWER_MODEL: '',
 };
 export { supportsOpenAITools } from './provider-registry.js';
 @Injectable()
@@ -53,6 +52,14 @@ export class LlmAdminService implements OnModuleInit {
     return this.initialize();
   }
   async initialize() {
+    for (const [key, oldValue, value] of [
+      ['DOCUMENT_OCR_TIMEOUT_MS', '300000', '120000'],
+      ['DOCUMENT_OCR_MAX_OUTPUT_TOKENS', '6000', '2048'],
+    ])
+      await this.prisma.runtimeSetting.updateMany({
+        where: { key, value: oldValue, updatedBy: null },
+        data: { value },
+      });
     // Earlier application seeds used 1024/2048 as if they were defaults. Clear
     // only untouched seeds; an administrator's explicit value remains intact.
     await this.prisma.runtimeSetting.updateMany({
@@ -71,59 +78,34 @@ export class LlmAdminService implements OnModuleInit {
       },
       data: { value: '' },
     });
-    for (const [key, value] of Object.entries(defaults))
+    const initialDefaults = {
+      ...defaults,
+      OLLAMA_BASE_URL: config.approvedLocalModelEndpoints[0] ?? '',
+    };
+    for (const [key, value] of Object.entries(initialDefaults))
       await this.prisma.runtimeSetting.upsert({
         where: { key },
         create: { key, value },
         update: {},
       });
-    if (defaults.AGENT_PROVIDER === 'ollama') {
-      try {
-        requireTrustedProviderEndpoint('ollama', config.ollamaUrl);
-        const tags = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/tags`, {
-          redirect: 'error',
-          signal: AbortSignal.timeout(5000),
-        });
-        const installed =
-          tags.ok &&
-          (((await tags.json()) as any).models ?? []).some((m: any) => m.name === defaults.AGENT_MODEL);
-        if (installed) {
-          const show = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/show`, {
-            method: 'POST',
-            redirect: 'error',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ model: defaults.AGENT_MODEL }),
-            signal: AbortSignal.timeout(5000),
-          });
-          const capabilities = show.ok ? (((await show.json()) as any).capabilities ?? []) : [];
-          await this.prisma.registeredModel.upsert({
-            where: {
-              provider_modelId: {
-                provider: 'ollama',
-                modelId: defaults.AGENT_MODEL,
-              },
-            },
-            create: {
-              provider: 'ollama',
-              modelId: defaults.AGENT_MODEL,
-              source: 'environment',
-              local: true,
-              available: true,
-              validationStatus: 'available',
-              compatible: capabilities.includes('tools'),
-            },
-            update: {
-              local: true,
-              available: true,
-              validationStatus: 'available',
-              compatible: capabilities.includes('tools'),
-            },
-          });
-        }
-      } catch {}
-    } else await this.register(defaults.AGENT_PROVIDER, defaults.AGENT_MODEL, 'environment');
-    if (process.env.GEMINI_API_KEY)
-      await this.register('google', process.env.GEMINI_MODEL_ID || 'google/gemini-3.6-flash', 'environment');
+    const stored = Object.fromEntries((await this.prisma.runtimeSetting.findMany()).map(({ key, value }) => [key, value]));
+    if (!stored.RAG_MODEL && stored.AGENT_PROVIDER === 'ollama' && stored.AGENT_MODEL)
+      await this.prisma.runtimeSetting.upsert({ where: { key: 'RAG_MODEL' }, create: { key: 'RAG_MODEL', value: stored.AGENT_MODEL }, update: {} });
+    if (!stored.RAG_PROVIDER && stored.RAG_MODEL)
+      await this.prisma.runtimeSetting.upsert({ where: { key: 'RAG_PROVIDER' }, create: { key: 'RAG_PROVIDER', value: 'ollama' }, update: { value: 'ollama' } });
+    if (!stored.EMBEDDING_MODEL) {
+      const indexed = await this.prisma.appDocumentVersion.findMany({
+        where: { status: 'ready', indexedChunkCount: { gt: 0 } },
+        distinct: ['embeddingModel', 'embeddingDimensions'],
+        select: { embeddingModel: true, embeddingDimensions: true },
+      });
+      if (indexed.length === 1 && indexed[0]?.embeddingModel?.startsWith('ollama/') && indexed[0].embeddingDimensions) {
+        await this.prisma.$transaction([
+          this.prisma.runtimeSetting.upsert({ where: { key: 'EMBEDDING_MODEL' }, create: { key: 'EMBEDDING_MODEL', value: indexed[0].embeddingModel.slice('ollama/'.length) }, update: {} }),
+          this.prisma.runtimeSetting.upsert({ where: { key: 'EMBEDDING_DIMENSIONS' }, create: { key: 'EMBEDDING_DIMENSIONS', value: String(indexed[0].embeddingDimensions) }, update: {} }),
+        ]);
+      }
+    }
   }
   private async register(provider: string, modelId: string, source = 'manual') {
     return this.prisma.registeredModel.upsert({
@@ -169,6 +151,8 @@ export class LlmAdminService implements OnModuleInit {
             'PLANNER_MODEL',
             'ANSWER_PROVIDER',
             'ANSWER_MODEL',
+            'RAG_PROVIDER',
+            'RAG_MODEL',
             'PLANNER_MAX_OUTPUT_TOKENS',
             'ANSWER_MAX_OUTPUT_TOKENS',
           ],
@@ -176,23 +160,30 @@ export class LlmAdminService implements OnModuleInit {
       },
     });
     const values = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-    return Object.fromEntries(
-      LLM_ROLES.map((role) => {
-        const provider = values[`${role}_PROVIDER`] ?? values.AGENT_PROVIDER ?? config.modelProvider;
-        const modelId = values[`${role}_MODEL`] ?? values.AGENT_MODEL ?? config.model;
-        const configured = values[`${role}_MAX_OUTPUT_TOKENS`]?.trim();
-        const maxOutputTokens = configured ? Number(configured) : null;
-        return [
-          role.toLowerCase(),
-          {
-            provider,
-            modelId,
-            source: values[`${role}_PROVIDER`] && values[`${role}_MODEL`] ? 'role' : 'shared',
-            maxOutputTokens,
-          },
-        ];
-      }),
-    );
+    return {
+      ...Object.fromEntries(
+        LLM_ROLES.map((role) => {
+          const provider = values[`${role}_PROVIDER`] ?? values.AGENT_PROVIDER ?? '';
+          const modelId = values[`${role}_MODEL`] ?? values.AGENT_MODEL ?? '';
+          const configured = values[`${role}_MAX_OUTPUT_TOKENS`]?.trim();
+          const maxOutputTokens = configured ? Number(configured) : null;
+          return [
+            role.toLowerCase(),
+            {
+              provider,
+              modelId,
+              source: values[`${role}_PROVIDER`] && values[`${role}_MODEL`] ? 'role' : 'shared',
+              maxOutputTokens,
+            },
+          ];
+        }),
+      ),
+      rag: {
+        provider: values.RAG_PROVIDER || (values.RAG_MODEL ? 'ollama' : ''),
+        modelId: values.RAG_MODEL ?? '',
+        source: values.RAG_MODEL ? 'role' : 'shared',
+      },
+    };
   }
   async updateRoleConfiguration(
     role: string,
@@ -200,7 +191,7 @@ export class LlmAdminService implements OnModuleInit {
     userId: string,
   ) {
     const normalized = role.toUpperCase();
-    if (!(LLM_ROLES as readonly string[]).includes(normalized))
+    if (!(LLM_ROLES as readonly string[]).includes(normalized) && normalized !== 'RAG')
       throw new BadRequestException('INVALID_LLM_ROLE');
     if (
       typeof input.provider !== 'string' ||
@@ -221,7 +212,9 @@ export class LlmAdminService implements OnModuleInit {
     const model = await this.prisma.registeredModel.findUnique({
       where: { provider_modelId: { provider, modelId: input.modelId } },
     });
-    if (!model?.enabled || !model.available || !model.compatible)
+    if (!model?.enabled || !model.available || (normalized === 'RAG'
+      ? !isRagModelCompatible(provider, model.capabilities)
+      : !model.compatible))
       throw new BadRequestException('MODEL_NOT_REGISTERED_OR_INCOMPATIBLE');
     const writes: any[] = [];
     for (const [key, value] of [
@@ -252,18 +245,59 @@ export class LlmAdminService implements OnModuleInit {
   }
   async updateSettings(input: Record<string, unknown>, userId: string) {
     const current = await this.settings();
+    if (Object.hasOwn(input, 'EMBEDDING_DIMENSIONS')) throw new BadRequestException('EMBEDDING_DIMENSIONS_ARE_DETECTED');
     const extractionValues = { ...current.settings, ...input } as Record<string, string>;
     try {
       parseOcrConfiguration(extractionValues);
     } catch {
       throw new BadRequestException('INVALID_DOCUMENT_OCR_SETTING');
     }
-    if (input.DOCUMENT_OCR_MODEL !== undefined) {
-      const modelId = extractionValues.DOCUMENT_OCR_MODEL;
-      const model = await this.prisma.registeredModel.findUnique({ where: { provider_modelId: { provider: 'ollama', modelId } } });
-      if (!model?.enabled || !model.available || !model.local)
-        throw new BadRequestException('DOCUMENT_OCR_MODEL_NOT_INSTALLED_LOCALLY');
+    if (input.OLLAMA_BASE_URL !== undefined && extractionValues.OLLAMA_BASE_URL.trim()) {
+      try { requireTrustedProviderEndpoint('ollama', extractionValues.OLLAMA_BASE_URL); }
+      catch { throw new BadRequestException('PROVIDER_ENDPOINT_NOT_APPROVED'); }
     }
+    const endpoint = extractionValues.OLLAMA_BASE_URL;
+    if (input.RAG_PROVIDER !== undefined || input.RAG_MODEL !== undefined)
+      throw new BadRequestException('USE_RAG_ROLE_CONFIGURATION');
+    const modelKeys = ['DOCUMENT_OCR_MODEL', 'DOCUMENT_VISION_MODEL', 'EMBEDDING_MODEL'];
+    const hasModelInput = modelKeys.some((key) => input[key] !== undefined && String(input[key]).trim());
+    if (hasModelInput && !endpoint.trim()) throw new BadRequestException('OLLAMA_BASE_URL_REQUIRED');
+    const needsOllama = Boolean(endpoint.trim()) && modelKeys.some((key) => String(extractionValues[key] ?? '').trim() &&
+      (input[key] !== undefined || input.OLLAMA_BASE_URL !== undefined));
+    if (needsOllama) {
+      const discovered = await discoverOllamaModels(endpoint, true);
+      const requireModel = (key: string, capabilities: string[], excluded: string[] = []) => {
+        const name = String(extractionValues[key] ?? '').trim();
+        if (!name) return;
+        const model = discovered.find((candidate) => candidate.name === name);
+        if (!model || !capabilities.every((capability) => model.capabilities.includes(capability)) || excluded.some((capability) => model.capabilities.includes(capability)))
+          throw new BadRequestException(`${key}_UNAVAILABLE_OR_INCOMPATIBLE`);
+        return model;
+      };
+      requireModel('DOCUMENT_OCR_MODEL', ['vision', 'completion'], ['embedding']);
+      requireModel('DOCUMENT_VISION_MODEL', ['vision', 'completion'], ['embedding']);
+      const embedding = requireModel('EMBEDDING_MODEL', ['embedding']);
+      if (embedding) {
+        const dimension = String(embedding.embeddingDimensions ?? '');
+        if (!dimension) throw new BadRequestException('EMBEDDING_DIMENSIONS_UNAVAILABLE');
+        const indexed = await this.prisma.appDocumentVersion.findMany({
+          where: { status: 'ready', indexedChunkCount: { gt: 0 } },
+          select: { embeddingModel: true, embeddingDimensions: true },
+        });
+        const priorModel = current.settings.EMBEDDING_MODEL;
+        const priorDimensions = current.settings.EMBEDDING_DIMENSIONS;
+        const changed = (priorModel && priorModel !== embedding.name) || (priorDimensions && priorDimensions !== dimension) ||
+          indexed.some((version) => version.embeddingModel !== `ollama/${embedding.name}` || String(version.embeddingDimensions) !== dimension);
+        if (changed && indexed.length) throw new BadRequestException('EMBEDDING_REINDEX_REQUIRED');
+        if (input.EMBEDDING_DIMENSIONS !== undefined && String(input.EMBEDDING_DIMENSIONS) !== dimension)
+          throw new BadRequestException('EMBEDDING_DIMENSIONS_ARE_DETECTED');
+        input.EMBEDDING_DIMENSIONS = dimension;
+      }
+    }
+    const chunks = ['SITEPILOT_CHUNK_MAX_TOKENS', 'SITEPILOT_CHUNK_TARGET_TOKENS', 'SITEPILOT_CHUNK_MIN_TOKENS', 'SITEPILOT_CHUNK_OVERLAP_TOKENS']
+      .map((key) => Number(extractionValues[key] ?? current.settings[key]));
+    if (chunks.some((value) => !Number.isSafeInteger(value) || value < 1) || chunks[1]! > chunks[0]! || chunks[2]! > chunks[1]! || chunks[3]! > Math.floor(chunks[0]! / 4))
+      throw new BadRequestException('INVALID_CHUNK_SETTINGS');
     const targetProvider = String(input.AGENT_PROVIDER ?? current.settings.AGENT_PROVIDER);
     const targetModel = String(input.AGENT_MODEL ?? current.settings.AGENT_MODEL);
     if (
@@ -288,6 +322,10 @@ export class LlmAdminService implements OnModuleInit {
         throw new BadRequestException('INVALID_PROVIDER');
       if (key === 'OLLAMA_THINK' && !['true', 'false'].includes(value))
         throw new BadRequestException('INVALID_BOOLEAN_SETTING');
+      if (['TYPEGRAPH_RERANK', 'TYPEGRAPH_GRAPH_EXTRACTION', 'DOCUMENT_OCR_ENABLED'].includes(key) && !['true', 'false'].includes(value))
+        throw new BadRequestException('INVALID_BOOLEAN_SETTING');
+      if (key === 'AGENT_RETRIEVAL_QUERY_LANGUAGE' && !['auto', 'original', 'english'].includes(value))
+        throw new BadRequestException('INVALID_QUERY_LANGUAGE');
       if (
         [
           'AGENT_HISTORY_MESSAGES',
@@ -298,6 +336,10 @@ export class LlmAdminService implements OnModuleInit {
           'ANSWER_MAX_CONTEXT_CHARS',
           'ANSWER_STREAM_MAX_DURATION_MS',
           'TYPEGRAPH_MIN_SCORE',
+          'SITEPILOT_CHUNK_MAX_TOKENS',
+          'SITEPILOT_CHUNK_TARGET_TOKENS',
+          'SITEPILOT_CHUNK_MIN_TOKENS',
+          'SITEPILOT_CHUNK_OVERLAP_TOKENS',
         ].includes(key)
       ) {
         const optionalTokenBudget = key === 'PLANNER_MAX_OUTPUT_TOKENS' || key === 'ANSWER_MAX_OUTPUT_TOKENS';
@@ -347,7 +389,8 @@ export class LlmAdminService implements OnModuleInit {
 
   async privacyConfiguration(tenantId?: string) {
     const policy = await loadPrivacyPolicyConfig(this.prisma, tenantId);
-    const ollamaEndpoint = modelEndpoint(LLM_PROVIDER.OLLAMA);
+    const { settings } = await this.settings();
+    const ollamaEndpoint = modelEndpoint(LLM_PROVIDER.OLLAMA, settings.OLLAMA_BASE_URL);
     const trusted = resolveProviderTrust(LLM_PROVIDER.OLLAMA, ollamaEndpoint) === 'LOCAL';
     return {
       classifications: PRIVACY_CLASSIFICATIONS,
@@ -487,43 +530,21 @@ export class LlmAdminService implements OnModuleInit {
     }> = [];
     let ollamaReachable = false;
     try {
-      requireTrustedProviderEndpoint('ollama', config.ollamaUrl);
-      const r = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/tags`, {
-        redirect: 'error',
-        signal: AbortSignal.timeout(8000),
-      });
-      if (r.ok) {
-        ollamaReachable = true;
-        for (const m of ((await r.json()) as any).models ?? []) {
-          let info: any = {};
-          try {
-            const show = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/show`, {
-              method: 'POST',
-              redirect: 'error',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model: m.name }),
-              signal: AbortSignal.timeout(8000),
-            });
-            if (show.ok) info = await show.json();
-          } catch {}
-          const caps = info.capabilities ?? [];
-          models.push({
-            provider: 'ollama',
-            modelId: m.name,
-            displayName: m.name,
-            source: 'ollama',
-            compatible: caps.includes('tools'),
-            local: true,
-            validationStatus: 'available',
-            capabilities: {
-              tools: caps.includes('tools'),
-              vision: caps.includes('vision'),
-              structuredOutput: caps.includes('structured_output'),
-              streaming: true,
-              temperature: true,
-            },
-          });
-        }
+      const { settings } = await this.settings();
+      const endpoint = settings.OLLAMA_BASE_URL;
+      requireTrustedProviderEndpoint('ollama', endpoint);
+      const discovered = await discoverOllamaModels(endpoint, true);
+      ollamaReachable = true;
+      for (const model of discovered) {
+        const caps = model.capabilities;
+        models.push({
+          provider: 'ollama', modelId: model.name, displayName: model.name, source: 'ollama',
+          compatible: caps.includes('tools'), local: true,
+          validationStatus: 'available',
+          capabilities: { tools: caps.includes('tools'), completion: caps.includes('completion') || caps.includes('tools'),
+            vision: caps.includes('vision'), embedding: caps.includes('embedding'), embeddingDimensions: model.embeddingDimensions,
+            structuredOutput: caps.includes('structured_output'), streaming: true, temperature: true },
+        });
       }
     } catch {}
     await this.prisma.registeredModel.updateMany({
@@ -565,12 +586,6 @@ export class LlmAdminService implements OnModuleInit {
             });
           }
     } catch {}
-    if ((await effectiveCredential(this.prisma, 'google')).key)
-      models.push({
-        provider: 'google',
-        modelId: process.env.GEMINI_MODEL_ID || 'google/gemini-3.6-flash',
-        source: process.env.GEMINI_API_KEY ? 'environment' : 'manual',
-      });
     const openai = (await effectiveCredential(this.prisma, 'openai')).key;
     if (openai)
       try {
@@ -624,6 +639,10 @@ export class LlmAdminService implements OnModuleInit {
       orderBy: [{ provider: 'asc' }, { modelId: 'asc' }],
     });
   }
+  async ocrModels() {
+    const { settings } = await this.settings();
+    return installedOcrModels(settings.OLLAMA_BASE_URL);
+  }
   async addModel(provider: string, modelId: string) {
     if (!modelId || modelId.length > 250 || /\s/.test(modelId))
       throw new BadRequestException('INVALID_MODEL_ID');
@@ -649,7 +668,7 @@ export class LlmAdminService implements OnModuleInit {
       .map((id) => {
         const provider = PROVIDER_DESCRIPTORS[id];
         return provider.category === 'local'
-          ? { id, configured: true, baseUrl: config.ollamaUrl }
+          ? { id, configured: Boolean(state.settings.OLLAMA_BASE_URL), baseUrl: state.settings.OLLAMA_BASE_URL, approvedEndpoints: config.approvedLocalModelEndpoints }
           : { id, configured: Boolean(state.secrets[`${provider.displayName}Configured`]) };
       });
   }
@@ -755,14 +774,21 @@ export class LlmAdminService implements OnModuleInit {
       detail = '';
     try {
       const descriptor = PROVIDER_DESCRIPTORS[model.provider as ProviderId];
+      if (model.provider === 'ollama') {
+        const { settings } = await this.settings();
+        const found = (await discoverOllamaModels(settings.OLLAMA_BASE_URL, true)).find(({ name }) => name === model.modelId);
+        available = Boolean(found);
+        compatible = Boolean(found && (found.capabilities.includes('completion') || found.capabilities.includes('tools')));
+        detail = available ? 'available' : 'not-installed';
+      } else {
       const apiKey = descriptor.category === 'cloud'
         ? (await effectiveCredential(this.prisma, model.provider as CloudProvider)).key
         : undefined;
-      if (descriptor.category === 'local') requireTrustedProviderEndpoint(model.provider, descriptor.endpoint()!);
       const result: Awaited<ReturnType<ProviderDescriptor['probeModel']>> = await descriptor.probeModel(model.modelId, apiKey);
       available = result.available;
       compatible = result.compatible ?? compatible;
       detail = result.detail;
+      }
     } catch {
       detail = 'provider-unreachable';
     }

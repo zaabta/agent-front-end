@@ -263,6 +263,7 @@ export const llmProviderSchema = z.object({
   id: z.string(),
   configured: z.boolean(),
   baseUrl: z.string().optional(),
+  approvedEndpoints: z.array(z.string()).optional(),
 });
 export const llmModelSchema = z.object({
   id: z.string(),
@@ -305,6 +306,7 @@ export const llmRoleConfigurationsSchema = z.object({
   router: llmRoleConfigurationSchema,
   planner: llmRoleConfigurationSchema,
   answer: llmRoleConfigurationSchema,
+  rag: llmRoleConfigurationSchema,
 });
 export const llmRuntimeSettingsSchema = z.object({
   settings: z.record(z.string(), z.string()),

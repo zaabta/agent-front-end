@@ -159,7 +159,7 @@ export function createPrivacyGateway(
   const terms = [...new Set([...policyConfig.sensitiveTerms, ...policyTerms])];
   const trust = (): PrivacyProviderTrust =>
     destination
-      ? resolveProviderTrust(destination.provider, modelEndpoint(destination.provider))
+      ? resolveProviderTrust(destination.provider, modelEndpoint(destination.provider, destination.ollamaUrl))
       : 'EXTERNAL';
   const classification = (value?: string): PrivacyClassification => {
     const normalized = value?.toUpperCase();
@@ -256,7 +256,7 @@ export function createPrivacyGateway(
     },
     setDestination(snapshot: RuntimeModelSnapshot) {
       destination = snapshot;
-      metrics.providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider));
+      metrics.providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider, snapshot.ollamaUrl));
     },
     mask: (
       value: string,
@@ -400,7 +400,7 @@ export function createPrivacyGateway(
       purpose: string,
       snapshot: RuntimeModelSnapshot,
     ): Promise<T> {
-      const providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider));
+      const providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider, snapshot.ollamaUrl));
       metrics.providerTrust = providerTrust;
       const decision = resolvePrivacyDecision(
         PRIVACY_CLASSIFICATION.INTERNAL,

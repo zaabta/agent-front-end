@@ -40,6 +40,8 @@ interface AgentBody {
   conversationId?: string;
 }
 
+type AgentCapabilities = { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
+
 @Controller('api/agent')
 @ApiTags('agent and conversations')
 @ApiBearerAuth('bearer')
@@ -67,6 +69,23 @@ export class AgentController {
     const { message, conversationId } = this.validateBody(body, false);
     try {
       return await this.agent.ask(message, conversationId, principal);
+    } catch (error) {
+      const failure = safeAgentClientResponse(error);
+      if (!failure) throw error;
+      throw new HttpException(failure.body, failure.statusCode);
+    }
+  }
+
+  @Post('test')
+  @InstallationOwnerOnly()
+  @ApiOperation({ summary: 'Run an isolated agent test with an explicit capability registry' })
+  async test(@Body() body: AgentBody & { capabilities?: AgentCapabilities }, @CurrentPrincipal() principal: AuthPrincipal) {
+    const { message } = this.validateBody(body, false);
+    const capabilities = body?.capabilities;
+    if (!capabilities || !['semanticAnalytics', 'rag', 'mcp', 'customTools'].every((key) => typeof capabilities[key as keyof AgentCapabilities] === 'boolean'))
+      throw new BadRequestException('INVALID_AGENT_CAPABILITIES');
+    try {
+      return await this.agent.test(message, capabilities, principal);
     } catch (error) {
       const failure = safeAgentClientResponse(error);
       if (!failure) throw error;

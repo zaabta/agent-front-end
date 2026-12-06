@@ -22,7 +22,7 @@ export function langGraphModelOptions(snapshot: RuntimeModelSnapshot) {
   if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)
     throw new Error('INVALID_RUNTIME_TEMPERATURE');
 
-  const baseURL = modelEndpoint(snapshot.provider);
+  const baseURL = modelEndpoint(snapshot.provider, snapshot.ollamaUrl);
   const model = snapshot.model.replace(new RegExp(`^${snapshot.provider}/`), '');
   return {
     model,
