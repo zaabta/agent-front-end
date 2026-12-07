@@ -35,7 +35,7 @@ export type AnswerProviderState = {
 
 async function generateUserFacingMessage(
   deps: {
-    privacy: Pick<PrivacyGateway, 'protectEvidence' | 'setDestination' | 'allowValues' | 'invoke'> &
+    privacy: Pick<PrivacyGateway, 'protectEvidence' | 'restoreForAnswer' | 'setDestination' | 'allowValues' | 'invoke'> &
       Partial<Pick<PrivacyGateway, 'setExecutionStage'>>;
     model?: AnswerModel;
     onUsage?: (record: GraphUsage) => Promise<void> | void;
@@ -78,7 +78,7 @@ async function generateUserFacingMessage(
 }
 
 export function createAnswerProvider(deps: {
-  privacy: Pick<PrivacyGateway, 'mask' | 'protectEvidence' | 'setDestination' | 'allowValues' | 'invoke'> &
+  privacy: Pick<PrivacyGateway, 'mask' | 'protectEvidence' | 'restoreForAnswer' | 'setDestination' | 'allowValues' | 'invoke'> &
     Partial<Pick<PrivacyGateway, 'setExecutionStage'>>;
   model?: AnswerModel;
   onUsage?: (record: GraphUsage) => Promise<void> | void;
@@ -134,8 +134,17 @@ export function createAnswerProvider(deps: {
       };
     }
     const items = (state.evidence?.items ?? []).filter((item) => item.type !== 'conversation-context');
-    const deterministic = renderDeterministicAnswer(state.answerStrategy, items);
+    const deterministicStartedAt = performance.now();
+    const deterministic = plan.evidenceAssessment?.status === 'sufficient'
+      ? renderDeterministicAnswer(state.answerStrategy, items, deps.privacy, state.message)
+      : undefined;
     if (deterministic) {
+      console.info(JSON.stringify({
+        event: 'agent_answer_provider_complete',
+        requestId: state.requestId,
+        mode: 'deterministic_structured',
+        latencyMs: Math.round(performance.now() - deterministicStartedAt),
+      }));
       await state.progress?.('stage', {
         stage: 'answer_provider',
         status: 'completed',

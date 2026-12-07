@@ -24,6 +24,7 @@ import {
 export const routeSchema = z.object({
   route: z.enum(['conversation', 'workspace']),
   contextRelevant: z.boolean(),
+  semanticAnalyticsRelevant: z.boolean().optional().default(false),
   rationale: z.string().max(300).optional(),
 });
 type RouterPhase =
@@ -39,8 +40,8 @@ type RouterPhase =
 
 function relevantCatalog(catalog: ToolCatalogEntry[]) {
   // The router needs only enough metadata to understand tool availability.
-  // Keep every authorized ID discoverable; budget catalog volume upstream.
-  return catalog.map((tool) => ({ ...tool, description: tool.description.slice(0, 500), input: {} }));
+  // Keep the complete schemas for the Planner and executor; the Router prompt projects IDs and descriptions below.
+  return catalog.map((tool) => ({ ...tool, description: tool.description.slice(0, 500) }));
 }
 
 export type RouterState = {
@@ -227,6 +228,8 @@ export function createSemanticRouter(deps: {
       return {
         route: validated.parsed.route,
         contextRelevant: validated.parsed.contextRelevant,
+        semanticAnalyticsRelevant: validated.parsed.semanticAnalyticsRelevant,
+        ...(validated.parsed.semanticAnalyticsRelevant ? { route: 'workspace' as const } : {}),
         previousContext: validated.parsed.contextRelevant ? state.previousContext : undefined,
         previousSelection: validated.parsed.contextRelevant ? state.previousSelection : undefined,
         toolEvidence: validated.parsed.contextRelevant ? availableToolEvidence : [],

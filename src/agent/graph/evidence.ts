@@ -118,6 +118,19 @@ export function createEvidencePackage(input: {
   for (const entry of input.toolResults) {
     const result = entry.result;
     if (entry.kind === 'structured') {
+      if (Array.isArray(result?.records)) {
+        for (const record of result.records) items.push({
+          id: `S${++structuredIndex}`,
+          type: 'structured',
+          scope: input.scope,
+          ...(entry.input !== undefined ? { input: entry.input } : {}),
+          ...(entry.outputSchema !== undefined ? { outputSchema: entry.outputSchema } : {}),
+          ...(entry.classification ? { classification: entry.classification } : {}),
+          ...(entry.invocationId ? { invocationId: entry.invocationId } : {}),
+          data: { record },
+        });
+        continue;
+      }
       items.push({
         id: `S${++structuredIndex}`,
         type: 'structured',

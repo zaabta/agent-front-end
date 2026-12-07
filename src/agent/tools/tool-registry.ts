@@ -55,8 +55,8 @@ export const builtinToolSchemas = {
         dimension: z.string().min(1).max(120),
         granularity: z.enum(['day', 'week', 'month', 'quarter', 'year']).optional(),
         dateRange: z.union([z.string().max(80), z.tuple([z.string().max(40), z.string().max(40)])]).optional(),
+        compareDateRange: z.array(z.tuple([z.string().max(40), z.string().max(40)])).max(4).optional(),
       }).strict()).max(3).optional(),
-      compareDateRange: z.array(z.tuple([z.string().max(40), z.string().max(40)])).max(4).optional(),
       order: z.record(z.string().max(120), z.enum(['asc', 'desc'])).optional(),
       limit: z.number().int().min(1).max(100).optional(),
     }).strict(),
@@ -77,6 +77,42 @@ export type CachedToolEvidence = {
   capturedAt: string;
 };
 export type ToolEvidenceResult = { name: string; result: unknown; kind?: 'documents' | 'structured' | 'tool'; classification?: string; version?: number; sourceLimitations?: string[]; input?: unknown; inputSchema?: unknown; outputSchema?: unknown; invocationId?: string; capturedAt?: string };
+export type ToolExecutionResult =
+  | { status: 'executed'; result: ToolEvidenceResult; toolId: string; answerStrategy?: string }
+  | { status: 'invalid'; missingFields: string[]; validationIssues?: Array<{ path: string; code: string; reason: string }> }
+  | { status: 'unavailable' };
+
+export function semanticQueryOutputSchema(result: any) {
+  const properties: Record<string, Record<string, unknown>> = {};
+  for (const member of result?.query?.measures ?? [])
+    if (typeof member === 'string') properties[member] = { type: 'number' };
+  for (const member of result?.query?.dimensions ?? [])
+    if (typeof member === 'string') properties[member] = { type: 'string' };
+  for (const item of result?.query?.timeDimensions ?? [])
+    if (typeof item?.dimension === 'string') properties[item.dimension] = { type: 'string', format: 'date-time' };
+  for (const [name, member] of Object.entries(result?.annotation?.measures ?? {}) as Array<[string, any]>) {
+    const type = String(member?.type).toLowerCase();
+    properties[name] = ['number', 'count', 'countdistinct', 'sum', 'avg', 'min', 'max'].includes(type)
+      ? { type: 'number', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
+      : { type: 'string' };
+  }
+  for (const [name, member] of Object.entries({
+    ...(result?.annotation?.dimensions ?? {}),
+    ...(result?.annotation?.timeDimensions ?? {}),
+  }) as Array<[string, any]>) {
+    const type = String(member?.type).toLowerCase();
+    properties[name] = type === 'time'
+      ? { type: 'string', format: 'date-time', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
+      : type === 'number' ? { type: 'number', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
+        : type === 'boolean' ? { type: 'boolean' }
+          : { type: 'string', ...(typeof member?.title === 'string' ? { title: member.title } : {}) };
+  }
+  return {
+    type: 'object',
+    'x-sitepilot-security': 'aggregate',
+    properties: { data: { type: 'array', items: { type: 'object', properties } } },
+  };
+}
 export type ToolExecutionContext = {
   principal: AuthPrincipal;
   route?: 'workspace' | 'conversation';
@@ -100,7 +136,7 @@ type RegisteredTool = {
   description: string;
   source?: string;
   schema: z.ZodTypeAny;
-  answerStrategy?: 'document-inventory' | 'dataset-inventory' | 'structured-rows';
+  answerStrategy?: 'document-inventory' | 'dataset-inventory' | 'structured-rows' | 'semantic-analytics-table';
   authorize: (args: unknown, context: ToolExecutionContext) => boolean;
   execute: (args: any, context: ToolExecutionContext) => Promise<unknown>;
   evidence: (result: unknown, args: unknown, context: ToolExecutionContext) => ToolEvidenceResult;
@@ -143,7 +179,16 @@ export function plannedToolSelections(
       return [{ id: step.toolId, args: step.args ?? {} }];
     return [];
   });
-  return planned;
+  const seen = new Set<string>();
+  return planned.filter((selection) => {
+    const args = selection.args && typeof selection.args === 'object' && !Array.isArray(selection.args)
+      ? Object.fromEntries(Object.entries(selection.args as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)))
+      : selection.args;
+    const key = `${selection.id}:${JSON.stringify(args)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function createAgentToolRegistry(deps: {
@@ -181,6 +226,7 @@ export function createAgentToolRegistry(deps: {
       version: 1,
       description: 'Run authorized Atomic semantic analytics after resolving requested metrics to discovered members. Supports database-side aggregation, ranking, grouping, filters, time ranges, comparisons, ratios, and calculations exposed by the semantic model. Optional filters may be omitted. Quantity totals require a single compatible measurement unit; only use verified relationships.',
       schema: builtinToolSchemas.semantic_query,
+      answerStrategy: 'semantic-analytics-table',
       authorize: (_args, context) => scoped(context) && Boolean(context.audit),
       execute: async ({ query }: { query: any }, context) => {
         const selectedMembers = [
@@ -193,17 +239,29 @@ export function createAgentToolRegistry(deps: {
           requestId: context.requestId,
           selectedMembers,
           filterMembers: (query.filters ?? []).map(({ member, operator }: { member: string; operator: string }) => ({ member, operator })),
-          compareDateRangeCount: query.compareDateRange?.length ?? 0,
+          compareDateRangeCount: (query.timeDimensions ?? []).reduce(
+            (count: number, item: { compareDateRange?: unknown[] }) => count + (item.compareDateRange?.length ?? 0), 0,
+          ),
         };
         const startedAt = performance.now();
         await context.audit!('AI_SEMANTIC_QUERY_STARTED', details);
         try {
           const result = await deps.semanticAnalytics!.query(query);
-          await context.audit!('AI_SEMANTIC_QUERY_COMPLETED', {
-            ...details,
-            rowCount: result.data.length,
-            latencyMs: Math.round(performance.now() - startedAt),
-          });
+          const execution = result.execution as { status: string; error?: Record<string, unknown> } | undefined;
+          if (execution?.status === 'invalid') {
+            await context.audit!('AI_SEMANTIC_QUERY_INVALID', {
+              ...details,
+              queryShape: result.query,
+              error: execution.error,
+              latencyMs: Math.round(performance.now() - startedAt),
+            });
+          } else if (execution?.status === 'completed') {
+            await context.audit!('AI_SEMANTIC_QUERY_COMPLETED', {
+              ...details,
+              rowCount: result.data.length,
+              latencyMs: Math.round(performance.now() - startedAt),
+            });
+          }
           return result;
         } catch (error) {
           await context.audit!('AI_SEMANTIC_QUERY_FAILED', {
@@ -214,7 +272,7 @@ export function createAgentToolRegistry(deps: {
           throw error;
         }
       },
-      evidence: (result) => ({ name: 'semantic_query', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
+      evidence: (result) => ({ name: 'semantic_query', kind: 'tool', classification: 'AGGREGATE', outputSchema: semanticQueryOutputSchema(result), result }),
     });
     register({
       id: 'semantic_explain',
@@ -546,7 +604,7 @@ export function createAgentToolRegistry(deps: {
     };
   }
 
-  async function execute(selection: PlannedToolSelection, context: ToolExecutionContext) {
+  async function execute(selection: PlannedToolSelection, context: ToolExecutionContext): Promise<ToolExecutionResult> {
     const catalogEntry = context.catalog.find((item) => item.id === selection.id);
     const tool = resolve(selection.id, context, catalogEntry);
     if (!tool) return { status: 'unavailable' as const };
@@ -555,6 +613,11 @@ export function createAgentToolRegistry(deps: {
     const restoredArgs = context.restore(selection.args, inputSchema);
     const parsed = tool.schema.safeParse(restoredArgs);
     if (!parsed.success) {
+      const validationIssues = parsed.error.issues.slice(0, 12).map((issue) => ({
+        path: issue.path.map((part) => typeof part === 'number' ? '[]' : typeof part === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(part) ? part : '*').join('.'),
+        code: issue.code,
+        reason: issue.message.slice(0, 180),
+      }));
       const schema = catalogEntry?.input as
         | { required?: unknown[] }
         | undefined;
@@ -568,7 +631,47 @@ export function createAgentToolRegistry(deps: {
         const field = issue.path.filter((part): part is string => typeof part === 'string').join('.');
         return field ? [field] : [];
       });
-      return { status: 'invalid' as const, missingFields: [...new Set([...requiredMissing, ...invalidFields])] };
+      const semanticQueryShape = selection.id === 'semantic_query'
+        ? (value: unknown) => {
+            const query = value && typeof value === 'object' && !Array.isArray(value)
+              ? (value as Record<string, unknown>).query
+              : undefined;
+            if (!query || typeof query !== 'object' || Array.isArray(query))
+              return { queryType: query === null ? 'null' : Array.isArray(query) ? 'array' : typeof query };
+            const object = query as Record<string, unknown>;
+            const member = (value: unknown) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*$/.test(value) ? value : undefined;
+            return {
+              queryKeys: Object.keys(object).sort(),
+              members: Object.fromEntries(['measures', 'dimensions', 'segments'].flatMap((key) =>
+                Array.isArray(object[key]) ? [[key, object[key].map(member).filter(Boolean)]] : [])),
+              filters: Array.isArray(object.filters) ? object.filters.slice(0, 20).map((filter) => ({
+                member: member((filter as Record<string, unknown>)?.member) ?? null,
+                operator: typeof (filter as Record<string, unknown>)?.operator === 'string' ? (filter as Record<string, unknown>).operator : null,
+                valuesType: Array.isArray((filter as Record<string, unknown>)?.values) ? 'array' : typeof (filter as Record<string, unknown>)?.values,
+              })) : [],
+              timeDimensions: Array.isArray(object.timeDimensions) ? object.timeDimensions.slice(0, 3).map((dimension) => ({
+                dimension: member((dimension as Record<string, unknown>)?.dimension) ?? null,
+                keys: dimension && typeof dimension === 'object' ? Object.keys(dimension).sort() : [],
+              })) : [],
+            };
+          }
+        : undefined;
+      console.info(JSON.stringify({
+        event: 'agent_tool_argument_validation_failed',
+        requestId: context.requestId,
+        toolId: selection.id,
+        validationSchema: 'registered_tool_input',
+        validationIssues,
+        ...(semanticQueryShape ? {
+          plannedArgumentShape: semanticQueryShape(selection.args),
+          restoredArgumentShape: semanticQueryShape(restoredArgs),
+        } : {}),
+      }));
+      return {
+        status: 'invalid' as const,
+        missingFields: [...new Set([...requiredMissing, ...invalidFields])],
+        validationIssues,
+      };
     }
     if (!tool.authorize(parsed.data, context)) throw new Error('REGISTERED_TOOL_UNAUTHORIZED');
     const progressName = tool.progressName ?? tool.id;

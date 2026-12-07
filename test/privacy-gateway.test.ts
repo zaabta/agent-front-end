@@ -25,7 +25,7 @@ test('external requests are masked and answer references restore locally', async
     {
       invoke: async (messages: unknown) => {
         outbound = JSON.stringify(messages);
-        const token = evidence.match(/\[FR_[^\]]+\]/)?.[0];
+        const token = evidence.match(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]+⟧/)?.[0];
         return `Employee ${token}`;
       },
     },
@@ -35,7 +35,7 @@ test('external requests are masked and answer references restore locally', async
     external,
   );
   assert.doesNotMatch(outbound, /Ahmet Yılmaz|102938|ali@example\.test/);
-  assert.match(outbound, /\[FR_/);
+  assert.match(outbound, /⟦VALUE:STRING:/);
   assert.equal(privacy.restoreForAnswer(response), 'Employee Ahmet Yılmaz');
   const metrics = privacy.snapshotMetrics();
   assert.equal(metrics.providerTrust, 'EXTERNAL');
@@ -61,8 +61,8 @@ test('credential-like input is never restored into a model answer', async () => 
     external,
   );
   assert.doesNotMatch(outbound, /synthetic-only-secret/);
-  assert.match(outbound, /FR_/);
-  assert.match(privacy.restoreForAnswer(response), /Credential \[FR_[^\]]+\]/);
+  assert.match(outbound, /⟦VALUE:(?:STRING|NUMBER|DATE):|FR_/);
+  assert.equal(privacy.restoreForAnswer(response), 'Credential [REDACTED]');
   assert.doesNotMatch(privacy.restoreForAnswer(response), /synthetic-only-secret/);
 });
 

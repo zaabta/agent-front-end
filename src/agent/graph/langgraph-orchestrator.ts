@@ -18,10 +18,12 @@ import {
   type ToolCatalogEntry,
   type CachedToolEvidence,
   type ToolEvidenceResult,
+  type PlannedToolSelection,
 } from '../tools/tool-registry.js';
 import { createSemanticRouter } from './semantic-router.js';
 import { createPlannerNode, type AgentPlan, type PlannerState } from './planner-node.js';
 import { createAnswerProvider } from './answer-provider.js';
+import { assessSemanticQueryEvidence } from './answer-strategies.js';
 import { createEvidencePreparationNodes } from './evidence-preparation-nodes.js';
 import { createLangGraphModel } from './model-factory.js';
 import { CLARIFICATION_SYSTEM_PROMPT } from './agent-prompts.js';
@@ -139,6 +141,10 @@ const GraphState = Annotation.Root({
   progress: Annotation<GraphProgress | undefined>,
   route: Annotation<'workspace' | 'conversation'>,
   contextRelevant: Annotation<boolean>,
+  semanticAnalyticsRelevant: Annotation<boolean>,
+  semanticDiscovery: Annotation<unknown>,
+  semanticDiscoveryEvidence: Annotation<ToolResult | undefined>,
+  semanticCatalogHydrated: Annotation<boolean>,
   catalog: Annotation<ToolCatalogEntry[]>,
   plan: Annotation<AgentPlan | undefined>,
   pendingToolCall: Annotation<PendingToolCall | null>,
@@ -195,18 +201,65 @@ export function createLangGraphOrchestrator(deps: {
 }) {
   const privacy = createPrivacyGateway(deps.privacyPolicyConfig, deps.principal.tenantId);
   const toolRegistry = createAgentToolRegistry(deps);
+  const activeCapabilities = deps.capabilities ?? { semanticAnalytics: true, rag: true, mcp: true, customTools: true };
+  const semanticOnlyMode = activeCapabilities.semanticAnalytics && !activeCapabilities.rag && !activeCapabilities.mcp && !activeCapabilities.customTools;
   const router = createSemanticRouter({
     catalog: toolRegistry.catalog,
     privacy,
     model: deps.models?.router,
     onUsage: deps.onUsage,
   });
-  const planner = createPlannerNode({
+  const plan = createPlannerNode({
     privacy,
     model: deps.models?.planner,
     onUsage: deps.onUsage,
     onDiagnostic: deps.onPlannerDiagnostic,
   });
+  const planner = async (state: PlannerState & {
+    route?: 'workspace' | 'conversation';
+    semanticAnalyticsRelevant?: boolean;
+    semanticDiscovery?: unknown;
+    semanticDiscoveryEvidence?: ToolResult;
+    semanticCatalogHydrated?: boolean;
+  }) => {
+    const discoverAvailable = state.catalog.some(({ id }) => id === 'semantic_discover');
+    const shouldHydrate = state.route === 'workspace' && discoverAvailable &&
+      !state.semanticDiscovery && (semanticOnlyMode || state.semanticAnalyticsRelevant);
+    if (!shouldHydrate) return plan(state);
+    const startedAt = performance.now();
+    const execution = await toolRegistry.execute({ id: 'semantic_discover', args: {} }, {
+      principal: state.principal,
+      route: state.route ?? 'workspace',
+      signal: state.signal,
+      requestId: state.requestId,
+      invocationId: randomUUID(),
+      previousSelection: state.previousSelection,
+      maxContextChars: state.runtime.planner.maxContextChars ?? 16_000,
+      catalog: state.catalog,
+      backendTools: deps.backendTools,
+      progress: state.progress,
+      audit: deps.onToolAudit,
+      restore: (value, schema) => privacy.restoreForTool(value, schema),
+    });
+    if (execution.status !== 'executed') throw new Error('SEMANTIC_DISCOVERY_FAILED');
+    const discoveryEvidence = execution.result;
+    const discovery = discoveryEvidence.result;
+    const domains = (discovery as { domains?: unknown[] } | undefined)?.domains;
+    if (!domains?.length) throw new Error('SEMANTIC_CATALOG_UNAVAILABLE');
+    console.info(JSON.stringify({
+      event: 'agent_semantic_catalog_hydrated', requestId: state.requestId,
+      domainCount: domains?.length ?? 0, semanticDiscoveryAvailable: Boolean(domains?.length),
+      durationMs: Math.round(performance.now() - startedAt),
+    }));
+    const catalog = state.catalog.filter(({ id }) => id !== 'semantic_discover');
+    return {
+      ...await plan({ ...state, catalog, semanticDiscovery: discovery }),
+      catalog,
+      semanticDiscovery: discovery,
+      semanticDiscoveryEvidence: discoveryEvidence,
+      semanticCatalogHydrated: true,
+    };
+  };
   const clarificationSchema = z.object({ question: z.string().min(1).max(500) });
   const createClarificationQuestion = async (state: typeof GraphState.State, fields: string[]) => {
     privacy.setDestination(state.runtime.planner);
@@ -307,16 +360,29 @@ export function createLangGraphOrchestrator(deps: {
       return {
         plan,
         toolResults: reusableToolResults,
-        toolsCalled: [],
+        toolsCalled: state.semanticCatalogHydrated ? ['semantic_discover'] : [],
         pendingToolCall,
-        toolEvidence: cacheableToolEvidence(reusableToolResults),
+        toolEvidence: cacheableToolEvidence([
+          ...reusableToolResults,
+          ...(state.semanticDiscoveryEvidence ? [state.semanticDiscoveryEvidence] : []),
+        ]),
         llmCalls,
       };
     }
     const toolResults: ToolResult[] = [...reusableToolResults];
-    const discoveryResults: ToolResult[] = [];
-    const toolsCalled: string[] = [];
+    const discoveryResults: ToolResult[] = state.semanticDiscoveryEvidence ? [state.semanticDiscoveryEvidence] : [];
+    let semanticDiscovery = state.semanticDiscovery ?? [...(state.toolEvidence ?? [])].reverse().find((item) => item.toolId === 'semantic_discover')?.data;
+    let fullSemanticCatalogDiscovered = state.semanticCatalogHydrated || (state.toolEvidence ?? []).some((item) => item.toolId === 'semantic_discover' &&
+      !(item.input as { domain?: unknown } | undefined)?.domain);
+    const toolsCalled: string[] = state.semanticCatalogHydrated ? ['semantic_discover'] : [];
     const sourceLimitations: string[] = [];
+    const isAnswerBearing = (result: ToolResult) => {
+      if (result.name === 'semantic_discover') return false;
+      if (result.kind === 'documents') return Boolean((result.result as { hits?: unknown[] })?.hits?.length);
+      if (result.name === 'semantic_query')
+        return (result.result as { execution?: { status?: string } })?.execution?.status === 'completed';
+      return true;
+    };
     let answerStrategy: string | undefined;
     let executionAttempts = 0;
     let planningAttempts = 0;
@@ -327,37 +393,42 @@ export function createLangGraphOrchestrator(deps: {
         : selection.args;
       return `${selection.id}:${JSON.stringify(args)}`;
     };
-    const replanWithEvidence = async () => {
+    const replanWithEvidence = async (feedback?: Record<string, unknown>): Promise<PlannedToolSelection[]> => {
       if (planningAttempts >= 5 || state.signal.aborted) return [];
       planningAttempts++;
+      const planningCatalog = fullSemanticCatalogDiscovered
+        ? state.catalog.filter(({ id }) => id !== 'semantic_discover')
+        : state.catalog;
       const reassessment = await planner({
         ...state,
         llmCalls,
+        catalog: planningCatalog,
+        semanticDiscovery,
         toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence([...toolResults, ...discoveryResults])],
         pendingToolCall: null,
         recoveryContext: {
           category: 'EVIDENCE_REASSESSMENT',
           retrySafe: false,
           attemptedCalls: [...attemptedToolCalls].slice(-5),
-          availableStrategies: state.catalog.map(({ id }) => id),
+          availableStrategies: planningCatalog.map(({ id }) => id),
           remainingExecutionAttempts: Math.max(0, 5 - executionAttempts),
+          ...feedback,
         },
       } as PlannerState);
       plan = reassessment.plan;
       llmCalls = reassessment.llmCalls;
-      const answerBearingResults = [...toolResults, ...discoveryResults].filter((result) => {
-        if (result.name === 'semantic_discover') return false;
-        if (result.kind === 'documents') return Boolean((result.result as { hits?: unknown[] })?.hits?.length);
-        return true;
-      });
+      const answerBearingResults = [...toolResults, ...discoveryResults].filter(isAnswerBearing);
       if (plan.evidenceAssessment?.status === 'sufficient' && answerBearingResults.length) return [];
-      if (plan.operation === 'clarify') return [];
+      if (plan.operation === 'clarify' || plan.operation === 'respond') return [];
       const next = plannedToolSelections(plan, state.message).filter((selection) => !attemptedToolCalls.has(callKey(selection)));
       if (next.length || planningAttempts >= 5) return next;
-      return replanWithEvidence();
+      return replanWithEvidence(feedback);
     };
     if (!selections.length && state.route === 'workspace' && plan.operation !== 'clarify')
       selections.push(...await replanWithEvidence());
+    const plannedOperation = plan.operation;
+    const plannedSelectionCount = selections.length;
+    let completionBasis: 'validated_answer_strategy' | 'validated_sequence' | undefined;
     for (let selectionIndex = 0; selectionIndex < selections.length; selectionIndex++) {
       const originalSelection = selections[selectionIndex]!;
       const selection = state.pendingToolCall?.toolId === originalSelection.id
@@ -384,6 +455,7 @@ export function createLangGraphOrchestrator(deps: {
       attemptedToolCalls.add(invocationKey);
       let result: Awaited<ReturnType<typeof toolRegistry.execute>>;
       executionAttempts++;
+      const toolStartedAt = performance.now();
       try {
         result = await toolRegistry.execute(selection, {
           principal: state.principal,
@@ -400,6 +472,11 @@ export function createLangGraphOrchestrator(deps: {
           restore: (value, schema) => privacy.restoreForTool(value, schema),
         });
       } catch (error) {
+        console.info(JSON.stringify({
+          event: 'agent_tool_execution_result', requestId: state.requestId, toolId: selection.id,
+          status: 'failed', durationMs: Math.round(performance.now() - toolStartedAt),
+          errorCode: error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.message) ? error.message : 'TOOL_EXECUTION_FAILED',
+        }));
         const failure = classifyCustomToolFailure(error);
         if (!failure?.recoverable) throw error;
         sourceLimitations.push('An authorized tool could not retrieve data because the upstream service or network was unavailable.');
@@ -418,7 +495,9 @@ export function createLangGraphOrchestrator(deps: {
           const nextSelections = plannedToolSelections(recovery.plan, state.message);
           if (recovery.plan.recoveryAction === 'retry' && retrySafe &&
             recovery.plan.operation === 'registered_tool' && recovery.plan.toolId === originalSelection.id) {
-            selections.push({ id: originalSelection.id, args: originalSelection.args });
+            const retry = { id: originalSelection.id, args: originalSelection.args };
+            attemptedToolCalls.delete(callKey(retry));
+            selections.push(retry);
           } else if (recovery.plan.recoveryAction === 'alternative') {
             const alternative = nextSelections.find((item) => item.id !== originalSelection.id);
             if (alternative) selections.push(alternative);
@@ -428,10 +507,62 @@ export function createLangGraphOrchestrator(deps: {
         continue;
       }
       if (result.status === 'unavailable') throw new CustomToolError('TOOL_UNAVAILABLE');
+      console.info(JSON.stringify({
+        event: 'agent_tool_execution_result', requestId: state.requestId, toolId: selection.id,
+        status: result.status, durationMs: Math.round(performance.now() - toolStartedAt),
+        ...(selection.id === 'semantic_discover' && result.status === 'executed' ? {
+          domainCount: ((result.result.result as { domains?: unknown[] } | undefined)?.domains ?? []).length,
+          catalogMetadataAvailable: Boolean((result.result.result as { domains?: unknown[] } | undefined)?.domains?.length),
+        } : {}),
+        ...(selection.id === 'semantic_query' && result.status === 'executed' ? {
+          rowCount: ((result.result.result as { data?: unknown[] } | undefined)?.data ?? []).length,
+          execution: (result.result.result as { execution?: unknown } | undefined)?.execution,
+          ...((result.result.result as { execution?: { status?: string; error?: unknown }; query?: unknown } | undefined)?.execution?.status === 'invalid' ? {
+            queryShape: (result.result.result as { query?: unknown }).query,
+            error: (result.result.result as { execution?: { error?: unknown } }).execution?.error,
+          } : {}),
+        } : {}),
+      }));
       if (result.status !== 'executed') {
         const missingFields = 'missingFields' in result && Array.isArray(result.missingFields)
           ? result.missingFields
           : [];
+        if (result.status === 'invalid' && 'validationIssues' in result && planningAttempts < 5 && executionAttempts < 5) {
+          const inputSchema = state.catalog.find(({ id }) => id === selection.id)?.input;
+          const corrected = await replanWithEvidence({
+            category: 'TOOL_ARGUMENT_VALIDATION',
+            failedToolId: selection.id,
+            validationIssues: result.validationIssues,
+            rejectedArguments: privacy.protectEvidence(selection.args, inputSchema, {
+              source: 'registered-tool', classification: selection.id.startsWith('semantic_') ? 'AGGREGATE' : 'INTERNAL',
+            }),
+          });
+          if (corrected.length) {
+            selections.splice(selectionIndex + 1);
+            selections.push(...corrected);
+            continue;
+          }
+          const question = plan.operation === 'clarify'
+            ? plan.reply ?? 'Please clarify the required tool arguments.'
+            : await createClarificationQuestion(state, missingFields);
+          const attempts = state.pendingToolCall?.attempts ?? 0;
+          return {
+            plan: { operation: 'clarify', reply: question },
+            pendingToolCall: attempts >= 1 ? null : {
+              toolId: selection.id,
+              args: (selection.args && typeof selection.args === 'object' ? selection.args : {}) as Record<string, unknown>,
+              missingFields,
+              intent: state.pendingToolCall?.intent ?? state.message,
+              attempts: attempts + 1,
+            },
+            toolResults,
+            toolsCalled,
+            sourceLimitations,
+            answerStrategy,
+            llmCalls,
+            toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
+          };
+        }
         const question = result.status === 'invalid'
           ? await createClarificationQuestion(state, missingFields)
           : 'I could not safely select an available capability. Please clarify your request.';
@@ -460,10 +591,13 @@ export function createLangGraphOrchestrator(deps: {
           toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
         };
       }
-      if (selection.id === 'semantic_discover') discoveryResults.push(result.result);
+      if (selection.id === 'semantic_discover') {
+        discoveryResults.push(result.result);
+        semanticDiscovery = result.result.result;
+        fullSemanticCatalogDiscovered = !(selection.args as { domain?: unknown } | undefined)?.domain;
+      }
       else toolResults.push(result.result);
       toolsCalled.push(result.result.name);
-      selections.splice(selectionIndex + 1);
       const documentSearchData = result.result.kind === 'documents'
         ? result.result.result as { hits?: unknown[]; diagnostics?: { candidateDocumentCount?: number }; documentLocations?: Array<{ documentId: string }> }
         : undefined;
@@ -473,7 +607,40 @@ export function createLangGraphOrchestrator(deps: {
           if (sourceLimitations[index] === noDocumentHitLimitation) sourceLimitations.splice(index, 1);
       }
       sourceLimitations.push(...(result.result.sourceLimitations ?? []));
-      answerStrategy = selections.length === 1 ? result.answerStrategy : undefined;
+      const answerBearingToolResults = toolResults.filter((item) => item.name !== 'semantic_discover' &&
+        (item.name !== 'semantic_query' || (item.result as any)?.execution?.status === 'completed'));
+      answerStrategy = result.answerStrategy && answerBearingToolResults.length === 1
+        ? result.answerStrategy
+        : undefined;
+      const semanticEvidence = result.result.name === 'semantic_query'
+        ? assessSemanticQueryEvidence(result.result.result, result.result.outputSchema)
+        : undefined;
+      const completeSingleSemanticQuery = selectionIndex + 1 === selections.length &&
+        plannedOperation === 'registered_tool' && plannedSelectionCount === 1 &&
+        result.result.name === 'semantic_query' && Boolean(result.answerStrategy) &&
+        semanticEvidence?.sufficient === true;
+      if (completeSingleSemanticQuery) {
+        plan = {
+          ...plan,
+          evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] },
+        };
+        completionBasis = 'validated_answer_strategy';
+        console.info(JSON.stringify({
+          event: 'agent_semantic_evidence_completeness',
+          requestId: state.requestId,
+          status: 'sufficient',
+          reason: semanticEvidence.reason,
+          plannerReassessmentSkipped: true,
+        }));
+      } else if (result.result.name === 'semantic_query') {
+        console.info(JSON.stringify({
+          event: 'agent_semantic_evidence_completeness',
+          requestId: state.requestId,
+          status: 'incomplete',
+          reason: semanticEvidence?.reason ?? 'deterministic_answer_strategy_unavailable',
+          plannerReassessmentSkipped: false,
+        }));
+      }
       const remainingAuthorizedStrategy = selections
         .slice(selectionIndex + 1)
         .some((item) => state.catalog.some((tool) => tool.id === item.id) && !attemptedToolCalls.has(callKey(item)));
@@ -559,7 +726,24 @@ export function createLangGraphOrchestrator(deps: {
         }
         plan = recovery.plan;
       }
-      selections.push(...await replanWithEvidence());
+      if (selectionIndex + 1 >= selections.length) {
+        const completedAnswerStrategy = completionBasis === 'validated_answer_strategy' || (plan.evidenceAssessment?.status === 'sufficient' &&
+          plannedOperation === 'registered_tool' &&
+          plannedSelectionCount === 1 && Boolean(result.answerStrategy) &&
+          (result.result.result as any)?.execution?.status === 'completed');
+        const completedPlannedSequence = plannedOperation === 'sequence' &&
+          selections.length === plannedSelectionCount && selectionIndex + 1 === plannedSelectionCount &&
+          !toolResults.some((item) => item.name === 'semantic_query' && (item.result as any)?.execution?.status !== 'completed');
+        if (completedAnswerStrategy) completionBasis = 'validated_answer_strategy';
+        else if (completedPlannedSequence) completionBasis = 'validated_sequence';
+        if (!completedAnswerStrategy && !completedPlannedSequence) {
+          const nextSelections = await replanWithEvidence();
+          selections.push(...nextSelections);
+          if (!nextSelections.length && plan.evidenceAssessment?.status === 'sufficient' && answerStrategy &&
+            toolResults.some((item) => item.name === 'semantic_query' && (item.result as any)?.execution?.status === 'completed'))
+            completionBasis = 'validated_answer_strategy';
+        }
+      }
     }
     console.info(JSON.stringify({
       event: 'agent_tool_execution_complete',
@@ -567,9 +751,12 @@ export function createLangGraphOrchestrator(deps: {
       route: state.route,
       selectedToolIds: selections.map((item) => item.id),
       executedToolIds: toolsCalled,
+      completionBasis: completionBasis ?? null,
       terminationReason: plan.operation === 'clarify'
         ? 'essential_clarification'
-        : plan.evidenceAssessment?.status === 'sufficient' && toolResults.length
+        : completionBasis && plan.evidenceAssessment?.status === 'sufficient'
+          ? 'validated_operation_completed'
+        : plan.evidenceAssessment?.status === 'sufficient' && toolResults.some(isAnswerBearing)
           ? 'evidence_sufficient'
           : executionAttempts >= 5
             ? 'execution_limit'
@@ -581,6 +768,13 @@ export function createLangGraphOrchestrator(deps: {
       documentHitCount: toolResults
         .filter((result) => result.kind === 'documents')
         .reduce((count, result) => count + (Array.isArray((result.result as any)?.hits) ? (result.result as any).hits.length : 0), 0),
+      executionStatus: toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'invalid') &&
+        toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'completed')
+        ? 'recovered' : toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'invalid')
+          ? 'invalid' : toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'completed')
+            ? 'completed' : toolResults.some((result) => result.name === 'semantic_query') ? 'failed' : 'not_applicable',
+      evidenceCompleteness: plan.evidenceAssessment?.status ?? 'not_assessed',
+      answerVerification: 'unverified',
     }));
     return {
       toolResults,
@@ -731,6 +925,10 @@ export function createLangGraphOrchestrator(deps: {
           progress: deps.progress,
           route: 'conversation',
           contextRelevant: false,
+          semanticAnalyticsRelevant: false,
+          semanticDiscovery: undefined,
+          semanticDiscoveryEvidence: undefined,
+          semanticCatalogHydrated: false,
           catalog: [],
           plan: undefined,
           pendingToolCall: input.pendingToolCall ?? null,

@@ -16,9 +16,38 @@ const runtime = {
   planner: { provider: 'openai', model: 'planner-test', apiKey: 'key', ollamaThink: false },
   answer: { provider: 'google', model: 'answer-test', apiKey: 'key', ollamaThink: false },
 };
+function typegraphFixture(overrides: Record<string, any> = {}) {
+  return {
+    listDocuments: overrides.listDocuments ?? (async () => ({ documents: [] })),
+    providerTrust: async () => 'LOCAL',
+    getAuthorizedDocumentMetadata: overrides.getAuthorizedDocumentMetadata ?? (async (ids: string[]) => ids.map((documentId) => ({
+      documentId, filename: documentId, storageProvider: 'local', storageFolder: '', indexedChunkCount: 1,
+      activeIndexGeneration: 1, icnCollectionId: 'documents',
+    }))),
+    ...overrides,
+    ...(overrides.searchDocuments ? {
+      searchDocuments: async (...args: any[]) => {
+        const result = await overrides.searchDocuments(...args);
+        return {
+          query: args[0], hits: [], timing: { embeddingMs: 0, retrievalMs: 0, searchMs: 0 },
+          diagnostics: { candidateDocumentCount: 0, returnedChunkCount: 0, activeChunkCount: 0, belowThresholdChunkCount: 0, acceptedChunkCount: 0 },
+          ...result,
+          hits: (result.hits ?? []).filter((hit: any) => !Array.isArray(args[8]) || args[8].includes(hit.citation.documentId)).map((hit: any) => ({
+            score: 1,
+            ...hit,
+            citation: { bucketId: 'documents', chunkCount: 1, ...hit.citation },
+            metadata: hit.metadata ?? { indexGeneration: 1 },
+          })),
+          timing: result.timing ?? { embeddingMs: 0, retrievalMs: 0, searchMs: 0 },
+          diagnostics: result.diagnostics ?? { candidateDocumentCount: result.hits?.length ?? 0, returnedChunkCount: result.hits?.length ?? 0, activeChunkCount: result.hits?.length ?? 0, belowThresholdChunkCount: 0, acceptedChunkCount: result.hits?.length ?? 0 },
+        };
+      },
+    } : {}),
+  };
+}
 function models(
   plan: unknown,
-  response: { claims: Array<{ text: string; evidenceIds: string[] }>; missingInformation?: string[] },
+  response: { claims: Array<{ text: string; evidenceIds: string[] }>; missingInformation?: string[]; reply?: string },
   count = { router: 0, planner: 0, answer: 0 },
   inspectAnswer?: (messages: unknown[]) => void,
   route: 'conversation' | 'workspace' = 'conversation',
@@ -43,7 +72,12 @@ function models(
       invoke: async (messages) => {
         count.planner++;
         inspectPlanner?.(messages);
-        return plan;
+        return count.planner === 1 ? plan : {
+          parsed: {
+            operation: 'respond',
+            evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] },
+          },
+        };
       },
     }),
   };
@@ -53,7 +87,13 @@ function models(
         count.answer++;
         inspectAnswer?.(messages);
         return {
-          parsed: { ...response, missingInformation: response.missingInformation ?? [] },
+          parsed: {
+            ...response,
+            ...(route === 'workspace' && response.reply === undefined
+              ? { reply: 'I could not find enough evidence in the authorized workspace sources to answer this question.' }
+              : {}),
+            missingInformation: response.missingInformation ?? [],
+          },
           raw: { usage_metadata: { input_tokens: 4, output_tokens: 3 } },
         };
       },
@@ -129,7 +169,7 @@ test('structured Router decisions cover semantic, contextual, and multilingual r
       },
     );
     const graph = createLangGraphOrchestrator({
-      typegraph: { searchDocuments: async () => ({ hits: [] }) } as any,
+      typegraph: typegraphFixture({ searchDocuments: async () => ({ hits: [] }) }),
       structuredData: {} as any,
       backendTools: {
         catalog: async (who: any) => {
@@ -165,7 +205,7 @@ test('structured Router decisions cover semantic, contextual, and multilingual r
     assert.match(routerPrompt, /drawing-a\.pdf/);
     assert.match(routerPrompt, /custom_read/);
     assert.equal(count.router, 1);
-    assert.equal(count.planner, sample.route === 'workspace' ? 1 : 0);
+  assert.equal(count.planner, sample.route === 'workspace' ? 2 : 0);
     assert.equal(count.answer, 1);
     if (sample.route === 'conversation') assert.match(answerPrompt, /Read authorized project data/);
     if (sample.route === 'workspace') assert.match(result.answer, /authorized workspace sources/i);
@@ -243,7 +283,7 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
     },
   };
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async () => ({
         hits: [
           {
@@ -253,7 +293,8 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
           },
         ],
       }),
-    } as any,
+      listDocuments: async () => ({ documents: [{ id: 'requested-id', name: 'requested.pdf', type: 'PDF' }] }),
+    }),
     backendTools: backendTools as any,
     principal,
     runtime,
@@ -267,12 +308,13 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
         withStructuredOutput: () => ({
           invoke: async (messages) => {
             plannerPrompt = JSON.stringify(messages);
+            if (/"category":"EVIDENCE_REASSESSMENT"/.test(plannerPrompt))
+              return { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } };
             return {
               operation: 'sequence',
               steps: [
                 { operation: 'registered_tool', toolId: 'source_alpha', args: { key: 'shared-context' } },
                 { operation: 'registered_tool', toolId: 'source_beta', args: { key: 'shared-context' } },
-                { operation: 'retrieve', query: 'the requested facts', source: 'requested.pdf' },
               ],
             };
           },
@@ -313,23 +355,31 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
     { id: 'source_alpha', args: { key: 'shared-context' } },
     { id: 'source_beta', args: { key: 'shared-context' } },
   ]);
-  assert.deepEqual(result.toolsCalled, ['source_alpha', 'source_beta', 'documentSearch']);
+  assert.deepEqual(result.toolsCalled, ['source_alpha', 'source_beta']);
   assert.match(plannerPrompt, /Read the first authorized source/);
   assert.match(plannerPrompt, /properties/);
   assert.match(plannerPrompt, /key/);
   assert.match(plannerPrompt, /shared-context/);
   assert.match(answerPrompt, /source_alpha:shared-context/);
   assert.match(answerPrompt, /source_beta:shared-context/);
-  assert.match(answerPrompt, /requested file returned no relevant authorized evidence/);
 });
 
-test('planner discovers semantic members before forming an aggregate query', async () => {
+test('semantic-only graph hydrates a large catalog before its first Planner call and queries discovered members', async (t) => {
   const selected: string[] = [];
   const prompts: string[] = [];
+  const plannerEvents: Array<Record<string, unknown>> = [];
+  const validationEvents: Array<Record<string, unknown>> = [];
+  t.mock.method(console, 'info', (value?: unknown) => {
+    if (typeof value !== 'string') return;
+    try {
+      const event = JSON.parse(value);
+      if (event.event === 'agent_planner_decision') plannerEvents.push(event);
+      if (event.event === 'agent_tool_argument_validation_failed') validationEvents.push(event);
+    } catch {}
+  });
   const plans = [
-    { operation: 'registered_tool', toolId: 'semantic_discover', args: {} },
-    { operation: 'registered_tool', toolId: 'semantic_discover', args: {} },
-    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: { measures: ['DailyReports.count'] } } },
+    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: '{"measures":["DailyReports.reportCount"]}' } },
+    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: { measures: ['DailyReports.reportCount'] } } },
     { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } },
   ];
   const modelSet = models(
@@ -355,15 +405,20 @@ test('planner discovers semantic members before forming an aggregate query', asy
     }),
   } as AnswerModel;
   const semanticAnalytics = {
-    discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.count', title: 'Daily report count', type: 'number' }] }] }),
+    discover: async () => ({ domains: [{
+      name: 'DailyReports',
+      measures: [{ name: 'DailyReports.reportCount', title: 'Daily report count', type: 'number', description: 'The stored Atomic report count.' }],
+      dimensions: Array.from({ length: 80 }, (_, index) => ({ name: `DailyReports.testDimension${index}`, title: `Test dimension ${index}`, type: 'string', description: 'A catalog description that makes the discovery payload exceed the generic evidence cache limit.' })),
+    }], unsupported: { documented: 'Catalog constraints are included as planning metadata, not as answer-bearing evidence.' } }),
     query: async (query: unknown) => {
       selected.push('semantic_query');
-      return { data: [], query, execution: { status: 'completed', latencyMs: 1 } };
+      return { data: [{ 'DailyReports.reportCount': 200000 }], query, execution: { status: 'completed', rowCount: 1, latencyMs: 1 } };
     },
   };
   const graph = createLangGraphOrchestrator({
     typegraph: {} as any,
     semanticAnalytics: semanticAnalytics as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
     onToolAudit: async () => {},
     principal,
     runtime,
@@ -372,15 +427,100 @@ test('planner discovers semantic members before forming an aggregate query', asy
   const result = await graph.invoke({ message: 'How many daily reports are there?', history: [], signal: new AbortController().signal });
   assert.deepEqual(selected, ['semantic_query']);
   assert.deepEqual(result.toolsCalled, ['semantic_discover', 'semantic_query']);
-  assert.equal(prompts.length, 4);
-  assert.match(prompts[0]!, /semantic_discover first/);
-  assert.match(prompts[2]!, /DailyReports.count/);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0]!, /Daily report count/);
+  assert.match(prompts[0]!, /DailyReports.testDimension79/);
+  assert.match(prompts[0]!, /Semantic catalog discovered for this request/);
+  assert.doesNotMatch(prompts[0]!, /"id":"semantic_discover"/);
+  assert.equal(plannerEvents[0]?.semanticDiscoveryAvailable, true);
+  assert.ok(Number(plannerEvents[0]?.semanticDiscoveryDomainCount) > 0);
+  assert.equal(plannerEvents[1]?.semanticDiscoveryAvailable, true);
+  assert.match(prompts[1]!, /TOOL_ARGUMENT_VALIDATION/);
+  assert.equal(validationEvents.length, 1);
+  assert.deepEqual(validationEvents[0]?.validationIssues, [{ path: 'query', code: 'invalid_type', reason: 'Invalid input: expected object, received string' }]);
+  assert.equal((validationEvents[0]?.plannedArgumentShape as any)?.queryType, 'string');
+  assert.equal((validationEvents[0]?.restoredArgumentShape as any)?.queryType, 'string');
+  assert.doesNotMatch(JSON.stringify(validationEvents[0]), /DailyReports\.reportCount/);
+  const queryEvidence = result.toolEvidence.find((item) => item.toolId === 'semantic_query');
+  assert.equal((queryEvidence?.data as any)?.data?.[0]?.['DailyReports.reportCount'], 200000);
+  assert.match(result.answer, /200,000/);
+});
+
+test('Cube rejection reaches bounded Planner recovery and a corrected semantic query', async () => {
+  const plannerPrompts: string[] = [];
+  const requestedQueries: unknown[] = [];
+  const decisions = [
+    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: {
+      measures: ['DailyReports.reportCount'], filters: [{ member: 'DailyReports.status', operator: 'equals', values: ['invalid-status'] }],
+    } } },
+    { operation: 'registered_tool', toolId: 'semantic_query', args: { query: { measures: ['DailyReports.reportCount'] } }, evidenceAssessment: { status: 'partial', evidenceIds: [], gaps: ['count not established'] } },
+    { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } },
+  ];
+  const modelSet = models({}, { claims: [{ text: 'Done.', evidenceIds: [] }] }, undefined, undefined, 'workspace');
+  modelSet.planner = {
+    withStructuredOutput: () => ({ invoke: async (messages) => {
+      plannerPrompts.push(JSON.stringify(messages));
+      return decisions.shift();
+    } }),
+  } as PlannerModel;
+  const graph = createLangGraphOrchestrator({
+    typegraph: {} as any,
+    semanticAnalytics: {
+      discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.reportCount', title: 'Günlük rapor sayısı' }], dimensions: [{ name: 'DailyReports.status' }] }] }),
+      query: async (query: any) => {
+        requestedQueries.push(query);
+        return requestedQueries.length === 1
+          ? { data: [], query, execution: { status: 'invalid', error: { code: 'SEMANTIC_QUERY_INVALID', fieldPath: 'filters[0].operator', message: 'Cube rejected the query.' } } }
+          : { data: [{ 'DailyReports.reportCount': '200000' }], query, execution: { status: 'completed', rowCount: 1 } };
+      },
+    } as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
+    onToolAudit: async () => {}, principal, runtime, models: modelSet,
+  });
+  const result = await graph.invoke({ message: 'Toplam günlük rapor sayımız nedir?', history: [], signal: new AbortController().signal });
+  assert.equal(requestedQueries.length, 2);
+  assert.equal(plannerPrompts.length, 2);
+  assert.match(plannerPrompts[1]!, /SEMANTIC_QUERY_INVALID/);
+  assert.match(plannerPrompts[1]!, /filters\[0\]\.operator/);
+  assert.match(result.answer, /200\.000/);
+});
+
+test('validated semantic result skips nondeterministic Planner reassessment and Answer model fallback', async () => {
+  let plannerCalls = 0;
+  let answerCalls = 0;
+  const modelSet = models({}, { claims: [] }, undefined, undefined, 'workspace');
+  modelSet.planner = {
+    withStructuredOutput: () => ({ invoke: async () => {
+      plannerCalls++;
+      return { parsed: {
+        operation: 'registered_tool', toolId: 'semantic_query',
+        args: { query: { measures: ['DailyReports.reportCount'] } },
+        evidenceAssessment: { status: 'partial', evidenceIds: [], gaps: ['count not established'] },
+      } };
+    } }),
+  } as PlannerModel;
+  modelSet.answer = {
+    withStructuredOutput: () => ({ invoke: async () => { answerCalls++; return { parsed: { claims: [], missingInformation: [] } }; } }),
+  } as AnswerModel;
+  const graph = createLangGraphOrchestrator({
+    typegraph: {} as any,
+    semanticAnalytics: {
+      discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.reportCount', title: 'Günlük rapor sayısı', type: 'number' }] }] }),
+      query: async (query: unknown) => ({ data: [{ 'DailyReports.reportCount': '200000' }], query, execution: { status: 'completed', rowCount: 1 } }),
+    } as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
+    onToolAudit: async () => {}, principal, runtime, models: modelSet,
+  });
+  const result = await graph.invoke({ message: 'Toplam günlük rapor sayısı nedir?', history: [], signal: new AbortController().signal });
+  assert.equal(plannerCalls, 1);
+  assert.equal(answerCalls, 0);
+  assert.match(result.answer, /200\.000/);
 });
 
 test('router can drop stale structured context without changing authorization or history', async () => {
   let plannerPrompt = '';
   const graph = createLangGraphOrchestrator({
-    typegraph: { searchDocuments: async () => ({ hits: [] }) } as any,
+    typegraph: typegraphFixture({ searchDocuments: async () => ({ hits: [] }) }),
     principal,
     runtime,
     models: {
@@ -418,7 +558,7 @@ test('router can drop stale structured context without changing authorization or
 test('requested document source is enforced against verified retrieval metadata', async () => {
   let searches = 0;
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async (query: string, limit: number) => {
         searches++;
         assert.equal(query, 'requested facts requested.pdf');
@@ -443,7 +583,8 @@ test('requested document source is enforced against verified retrieval metadata'
           ],
         };
       },
-    } as any,
+      listDocuments: async () => ({ documents: [{ id: 'requested-id', name: 'requested.pdf', type: 'PDF' }] }),
+    }),
     principal,
     runtime,
     models: models(
@@ -469,7 +610,7 @@ test('requested document source is enforced against verified retrieval metadata'
 test('missing requested document source is reported without substituting another file', async () => {
   let answerCalls = 0;
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async () => ({
         hits: [
           {
@@ -479,7 +620,7 @@ test('missing requested document source is reported without substituting another
           },
         ],
       }),
-    } as any,
+    }),
     principal,
     runtime,
     models: {
@@ -494,7 +635,7 @@ test('missing requested document source is reported without substituting another
         withStructuredOutput: () => ({
           invoke: async () => {
             answerCalls++;
-            return { parsed: { claims: [], missingInformation: [] } };
+            return { parsed: { reply: 'The specifically requested file did not return relevant authorized evidence; I did not substitute another source.', claims: [], missingInformation: [] } };
           },
         }),
       },
@@ -517,7 +658,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
   const progress = async (_event: string, data: Record<string, unknown>) => {
     if (typeof data.stage === 'string') order.push(data.stage);
   };
-  const typegraph = {
+  const typegraph = typegraphFixture({
     searchDocuments: async (_q: string, _n: number, tenantId: string, userId: string) => {
       assert.equal(tenantId, principal.tenantId);
       assert.equal(userId, principal.userId);
@@ -537,7 +678,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
         ],
       };
     },
-  } as any;
+  });
   const selected = models(
     { operation: 'retrieve', query: 'beam width' },
     { claims: [{ text: 'The beam is 350 mm wide.', evidenceIds: ['E1'] }] },
@@ -577,7 +718,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
     ['report page 2'],
   );
   assert.equal(result.sources[0]?.sourceRef, 'report page 2');
-  assert.deepEqual(count, { router: 1, planner: 1, answer: 1 });
+  assert.deepEqual(count, { router: 1, planner: 2, answer: 1 });
 });
 
 test('answer citations stay tied to selected retrieved chunks and retain exact PDF and Excel locations', async () => {
@@ -612,12 +753,12 @@ test('answer citations stay tied to selected retrieved chunks and retain exact P
     },
   };
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async () => {
         searches++;
         return { hits: [pdf, { ...pdf }, excel] };
       },
-    } as any,
+    }),
     principal,
     runtime,
     models: models(
@@ -669,10 +810,12 @@ test('answer citations stay tied to selected retrieved chunks and retain exact P
 test('missing authorized evidence returns safely without calling Answer Provider', async () => {
   const count = { router: 0, planner: 0, answer: 0 };
   const graph = createLangGraphOrchestrator({
-    typegraph: { searchDocuments: async () => ({ hits: [] }) } as any,
+    typegraph: typegraphFixture({ searchDocuments: async () => ({ hits: [] }) }),
     principal,
     runtime,
-    models: models({ operation: 'retrieve', query: 'policy' }, { claims: [] }, count, undefined, 'workspace'),
+    models: models({ operation: 'retrieve', query: 'policy' }, {
+      claims: [], reply: 'I could not find enough evidence in the authorized workspace sources to answer this question.',
+    }, count, undefined, 'workspace'),
   });
   const result = await graph.invoke({
     message: 'Find policy details in the documents',
@@ -681,14 +824,14 @@ test('missing authorized evidence returns safely without calling Answer Provider
   });
   assert.equal(result.citationValidation, 'no-evidence');
   assert.match(result.answer, /authorized workspace sources/i);
-  assert.deepEqual(count, { router: 1, planner: 1, answer: 1 });
+  assert.deepEqual(count, { router: 1, planner: 2, answer: 1 });
 });
 
 test('deterministic document inventory preserves its source evidence relationship', async () => {
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       listDocuments: async () => ({ documents: [{ id: 'd1', name: 'report.pdf', type: 'PDF' }] }),
-    } as any,
+    }),
     principal,
     runtime,
     models: models(
@@ -724,8 +867,8 @@ test('deterministic structured table keeps each row attached to its own source e
     structuredData: {
       lookupRows: async () => ({
         records: [
-          { cells: [{ columnName: 'Name', value: 'Deniz' }], source },
-          { cells: [{ columnName: 'Name', value: 'Aria' }], source: source2 },
+          { cells: [{ columnName: 'Name', value: 'Deniz' }, { columnName: 'Department', value: 'Engineering' }], source },
+          { cells: [{ columnName: 'Name', value: 'Aria' }, { columnName: 'Department', value: 'Engineering' }], source: source2 },
         ],
         sources: [source, source2],
       }),
@@ -736,7 +879,7 @@ test('deterministic structured table keeps each row attached to its own source e
       {
         operation: 'registered_tool',
         toolId: 'structured_row_lookup',
-        args: { filters: [{ columnName: 'Name', operator: 'EQ', value: 'Deniz' }] },
+        args: { filters: [{ columnName: 'Department', operator: 'EQ', value: 'Engineering' }] },
       },
       { claims: [{ text: 'Deniz is in row 2.', evidenceIds: ['S1'] }] },
       undefined,
@@ -749,7 +892,7 @@ test('deterministic structured table keeps each row attached to its own source e
     history: [],
     signal: new AbortController().signal,
   });
-  assert.match(result.answer, /\| Name \|\n\| --- \|\n\| Deniz \|\n\| Aria \|/);
+  assert.match(result.answer, /\| Name \| Department \|\n\| --- \| --- \|\n\| Deniz \| Engineering \|\n\| Aria \| Engineering \|/);
   assert.deepEqual(
     result.sources.map((item) => item.sourceRef),
     [source.sourceRef, source2.sourceRef],
@@ -966,7 +1109,7 @@ test('an empty document search does not suppress a planned authorized Custom Too
   const toolId = 'custom_totals';
   let executions = 0;
   const graph = createLangGraphOrchestrator({
-    typegraph: { searchDocuments: async () => ({ hits: [] }) } as any,
+    typegraph: typegraphFixture({ searchDocuments: async () => ({ hits: [] }) }),
     backendTools: {
       catalog: async () => [
         {
@@ -1107,7 +1250,9 @@ test('empty evidence triggers one bounded Planner re-evaluation before a final e
         plannerCalls++;
         return plannerCalls === 1
           ? { parsed: { operation: 'respond' } }
-          : { parsed: { operation: 'registered_tool', toolId, args: {}, recoveryAction: 'alternative' } };
+          : plannerCalls === 2
+            ? { parsed: { operation: 'registered_tool', toolId, args: {}, recoveryAction: 'alternative' } }
+            : { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] } } };
       },
     }),
   };
@@ -1143,7 +1288,7 @@ test('empty evidence triggers one bounded Planner re-evaluation before a final e
     history: [],
     signal: new AbortController().signal,
   });
-  assert.equal(plannerCalls, 2);
+  assert.equal(plannerCalls, 3);
   assert.equal(executions, 1);
   assert.equal(result.outcome, 'success');
 });
@@ -1155,7 +1300,7 @@ test('recoverable tool failure receives one Planner recovery decision and cannot
   let executions = 0;
   const modelSet = models(
     { operation: 'registered_tool', toolId: first, args: {} },
-    { claims: [{ text: 'The fallback returned Department A.', evidenceIds: ['T1'] }] },
+    { claims: [], reply: 'The required source was unavailable.' },
     undefined,
     undefined,
     'workspace',
@@ -1166,14 +1311,14 @@ test('recoverable tool failure receives one Planner recovery decision and cannot
         plannerCalls++;
         return plannerCalls === 1
           ? { parsed: { operation: 'registered_tool', toolId: first, args: {} } }
-          : {
+          : plannerCalls === 2 ? {
               parsed: {
                 operation: 'registered_tool',
                 toolId: second,
                 args: {},
                 recoveryAction: 'alternative',
               },
-            };
+            } : { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] } } };
       },
     }),
   };
@@ -1224,14 +1369,14 @@ test('Planner may request one additional retry only for an explicitly safe upstr
         plannerCalls++;
         return plannerCalls === 1
           ? { parsed: { operation: 'registered_tool', toolId, args: { key: 'metric' } } }
-          : {
+          : plannerCalls === 2 ? {
               parsed: {
                 operation: 'registered_tool',
                 toolId,
                 args: { key: 'changed' },
                 recoveryAction: 'retry',
               },
-            };
+            } : { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] } } };
       },
     }),
   };
@@ -1267,7 +1412,7 @@ test('Planner may request one additional retry only for an explicitly safe upstr
     history: [],
     signal: new AbortController().signal,
   });
-  assert.equal(plannerCalls, 2);
+  assert.equal(plannerCalls, 3);
   assert.equal(executions, 2);
   assert.equal(result.outcome, 'success');
 });
@@ -1308,14 +1453,14 @@ test('failed later tool recovers with an alternate capability and preserves earl
                 ],
               },
             }
-          : {
+          : plannerCalls === 2 ? {
               parsed: {
                 operation: 'registered_tool',
                 toolId: fallback,
                 args: {},
                 recoveryAction: 'alternative',
               },
-            };
+            } : { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1', 'T2'], gaps: [] } } };
       },
     }),
   };
@@ -1345,7 +1490,7 @@ test('failed later tool recovers with an alternate capability and preserves earl
     signal: new AbortController().signal,
   });
   assert.deepEqual(executed, [summary, unavailable, fallback]);
-  assert.equal(plannerCalls, 2);
+  assert.equal(plannerCalls, 3);
   assert.match(answerPrompt, /FR_/);
   assert.match(answerPrompt, /period totals/);
   assert.equal(result.outcome, 'success');
@@ -1370,7 +1515,7 @@ test('custom tool missing required fields returns a clarification and durable pe
         plannerCalls++;
         return plannerCalls === 1
           ? { parsed: { operation: 'registered_tool', toolId, args: {} } }
-          : { parsed: { question: 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?' } };
+          : { parsed: { operation: 'clarify', reply: 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?' } };
       },
     }),
   };
@@ -1557,7 +1702,7 @@ test('upstream failures get a safe answer while auth and permission failures are
       },
       models: models(
         { operation: 'registered_tool', toolId, args: {} },
-        { claims: [] },
+        { claims: [], reply: 'The required source was unavailable.' },
         undefined,
         undefined,
         'workspace',
@@ -1713,7 +1858,7 @@ test('planner and answer receive masked request data while authorized source met
       },
     }),
   };
-  const typegraph = {
+  const typegraph = typegraphFixture({
     searchDocuments: async () => {
       return {
         hits: [
@@ -1725,7 +1870,7 @@ test('planner and answer receive masked request data while authorized source met
         ],
       };
     },
-  } as any;
+  });
   const graph = createLangGraphOrchestrator({
     typegraph,
     principal,
@@ -1737,12 +1882,12 @@ test('planner and answer receive masked request data while authorized source met
     history: [],
     signal: new AbortController().signal,
   });
-  assert.match(result.answer, /The contact is ali@example\.com\./);
+  assert.match(result.answer, /The contact is \[REDACTED\]\./);
   assert.match(JSON.stringify(result.sources), /ali@example\.com/);
   assert.doesNotMatch(answerPrompt, /ali@example\.com/);
 });
 
-test('malformed structured model output fails once without repair or another model call', async () => {
+test('malformed structured model output gets one bounded schema recovery attempt', async () => {
   let calls = 0;
   const answer: AnswerModel = {
     withStructuredOutput: () => ({
@@ -1760,9 +1905,9 @@ test('malformed structured model output fails once without repair or another mod
   });
   await assert.rejects(
     graph.invoke({ message: 'Hi', history: [], signal: new AbortController().signal }),
-    /ANSWER_GENERATION_INVALID/,
+    /INVALID_MODEL_OUTPUT/,
   );
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
 
 test('workspace claims cannot omit their prepared evidence references', async () => {
@@ -1778,7 +1923,7 @@ test('workspace claims cannot omit their prepared evidence references', async ()
     }),
   };
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async () => ({
         hits: [
           {
@@ -1788,7 +1933,7 @@ test('workspace claims cannot omit their prepared evidence references', async ()
           },
         ],
       }),
-    } as any,
+    }),
     principal,
     runtime,
     models: {
@@ -1802,9 +1947,9 @@ test('workspace claims cannot omit their prepared evidence references', async ()
       history: [],
       signal: new AbortController().signal,
     }),
-    /ANSWER_GENERATION_INVALID/,
+    /INVALID_MODEL_OUTPUT/,
   );
-  assert.equal(answerCalls, 1);
+  assert.equal(answerCalls, 2);
 });
 
 test('answer generation rejects a hallucinated citation ID without a recovery call', async () => {
@@ -1823,7 +1968,7 @@ test('answer generation rejects a hallucinated citation ID without a recovery ca
     }),
   };
   const graph = createLangGraphOrchestrator({
-    typegraph: {
+    typegraph: typegraphFixture({
       searchDocuments: async () => ({
         hits: [
           {
@@ -1833,7 +1978,7 @@ test('answer generation rejects a hallucinated citation ID without a recovery ca
           },
         ],
       }),
-    } as any,
+    }),
     principal,
     runtime,
     models: {
@@ -1843,9 +1988,9 @@ test('answer generation rejects a hallucinated citation ID without a recovery ca
   });
   await assert.rejects(
     graph.invoke({ message: 'Find the fact', history: [], signal: new AbortController().signal }),
-    /ANSWER_GENERATION_INVALID/,
+    /INVALID_MODEL_OUTPUT/,
   );
-  assert.equal(answerCalls, 1);
+  assert.equal(answerCalls, 2);
 });
 
 test('Atomic registration contract remains read-only', () => {

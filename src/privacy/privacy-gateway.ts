@@ -17,6 +17,7 @@ import type { PrivacyClassification, PrivacyPolicyConfig, PrivacyProviderTrust }
 
 type Schema = {
   type?: string | string[];
+  format?: string;
   properties?: Record<string, Schema>;
   items?: Schema;
   additionalProperties?: Schema | boolean;
@@ -38,6 +39,7 @@ export function createPrivacyGateway(
   const referencesByValue = new Map<string, string>();
   const protocolValues = new Set<string>();
   const numericPlaceholders = new Set<string>();
+  const typedReferences = new Map<string, string>();
   let maskTextVault: Vault | undefined;
   let allowlistCache: string[] | undefined;
   const metrics = {
@@ -48,6 +50,9 @@ export function createPrivacyGateway(
     maskedValueCount: 0,
     restoredValueCount: 0,
     redactedValueCount: 0,
+    evidenceMaskingMs: 0,
+    promptProtectionMs: 0,
+    restorationMs: 0,
     blockedRequestCount: 0,
     policyDecision: PRIVACY_ACTION.MASK as string,
     evidenceCounts: { total: 0, documents: 0, registeredTools: 0, structured: 0 },
@@ -131,23 +136,57 @@ export function createPrivacyGateway(
       ]));
     return value;
   };
+  const retainMaskedValue = (value: string, type: 'NUMBER' | 'DATE' | 'STRING') => {
+    const key = `${type}:${value}`;
+    let reference = referencesByValue.get(key);
+    if (!reference) {
+      reference = `⟦VALUE:${type}:${randomUUID()}⟧`;
+      referencesByValue.set(key, reference);
+    }
+    typedReferences.set(reference, value);
+    allowlistCache = undefined;
+    if (type === 'NUMBER') numericPlaceholders.add(reference);
+    return reference;
+  };
+  const isKnownMaskedReference = (value: string) =>
+    typedReferences.has(value) || [...vaults.values()].some((purposes) =>
+      [...purposes].some((vault) => {
+        const state = vaultState.get(vault);
+        return Boolean(state?.mappings.has(value) || [...(state?.references.values() ?? [])].includes(value));
+      }),
+    );
+  const removeUnresolvedReferences = (value: unknown): unknown => {
+    if (typeof value === 'string')
+      return value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g, '[REDACTED]');
+    if (Array.isArray(value)) return value.map(removeUnresolvedReferences);
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, removeUnresolvedReferences(item)]));
+    return value;
+  };
   const restoreFrom = (value: unknown, purposes: string[]) => {
+    const startedAt = performance.now();
+    try {
     const sourceText = JSON.stringify(value);
     const mappings = new Map(
       purposes.flatMap((purpose) =>
         [...(vaults.get(purpose) ?? [])].flatMap((vault) => [...(vaultState.get(vault)?.mappings ?? [])]),
       ),
     );
-    const restored = restore(value, mappings);
+    for (const [reference, original] of typedReferences) mappings.set(reference, original);
+    const restored = removeUnresolvedReferences(restore(value, mappings));
     const restoredText = JSON.stringify(restored);
     if (restoredText && /⟦VALUE:(?:STRING|NUMBER|DATE):[0-9a-f-]{36}⟧/i.test(restoredText))
       throw new Error('INVALID_PRIVACY_REFERENCE');
     if (sourceText !== restoredText) metrics.restoredValueCount++;
     return restored;
+    } finally {
+      metrics.restorationMs += performance.now() - startedAt;
+    }
   };
   const allowlist = () => allowlistCache ??= [
     ...new Set([
       ...protocolValues,
+      ...typedReferences.keys(),
       ...[...vaults.values()].flatMap((purposes) =>
         [...purposes].flatMap((vault) => [...(vaultState.get(vault)?.references.values() ?? [])]),
       ),
@@ -280,8 +319,8 @@ export function createPrivacyGateway(
       schema: unknown,
       context: { source?: string; documentClassification?: string; classification?: string } = {},
     ): string {
-      const exactValues: string[] = [];
-      const numericValues = new Set<string>();
+      const startedAt = performance.now();
+      try {
       const visit = (
         item: unknown,
         contract?: Schema,
@@ -320,14 +359,27 @@ export function createPrivacyGateway(
           metrics.redactedValueCount++;
           return '[REDACTED_SECRET]';
         }
+        if (typeof item === 'string' && isKnownMaskedReference(item)) return item;
         if (action === PRIVACY_ACTION.ALLOW) {
           if (typeof item !== 'object' || item === null) return item;
         }
         if (action === PRIVACY_ACTION.MASK && (typeof item === 'string' || typeof item === 'number')) {
+          if (protocolValues.has(String(item))) return item;
+          const type = contract?.type;
+          const numericContract = type === 'number' || type === 'integer' ||
+            (Array.isArray(type) && type.some((entry) => entry === 'number' || entry === 'integer'));
+          const numericValue = typeof item === 'number' || (numericContract && typeof item === 'string' &&
+            item.trim() !== '' && Number.isFinite(Number(item)));
           if (explicitlyClassified || decision.fieldSpecific || typeof item === 'number') {
-            exactValues.push(String(item));
-            if (typeof item === 'number') numericValues.add(String(item));
-            return String(item);
+            const dateValue = contract?.format === 'date-time' && typeof item === 'string' &&
+              Number.isFinite(Date.parse(item));
+            if (!numericValue && !dateValue && typeof item === 'string' && scan(item, {
+              preset: 'llm', enable: ['high_entropy'], includeValues: true,
+            }).some((finding) => finding.risk === 'critical')) {
+              metrics.redactedValueCount++;
+              return '[REDACTED_SECRET]';
+            }
+            return retainMaskedValue(String(item), numericValue ? 'NUMBER' : dateValue ? 'DATE' : 'STRING');
           }
           return maskText(String(item), {
             classification: classified,
@@ -361,37 +413,10 @@ export function createPrivacyGateway(
         return item;
       };
       const prepared = visit(value, schema as Schema);
-      if (exactValues.length) {
-        const vault = createVault({
-          preset: 'llm',
-          enable: ['high_entropy'],
-          redactKeys: false,
-          allow: allowlist(),
-          terms: [...terms, ...exactValues],
-        });
-        const masked = safelyRedact(prepared, vault);
-        const entriesByPlaceholder = new Map(vault.entries());
-        const placeholders = new Set(entriesByPlaceholder.keys());
-        const collectNumericPlaceholders = (item: unknown, contract?: Schema) => {
-          const type = contract?.type;
-          const numeric = type === 'number' || type === 'integer' ||
-            (Array.isArray(type) && type.some((entry) => entry === 'number' || entry === 'integer'));
-          if (numeric && typeof item === 'string' && placeholders.has(item) &&
-              numericValues.has(entriesByPlaceholder.get(item) ?? ''))
-            numericPlaceholders.add(item);
-          if (Array.isArray(item)) {
-            for (const child of item) collectNumericPlaceholders(child, contract?.items);
-          } else if (item && typeof item === 'object') {
-            const props = contract?.properties ?? {};
-            for (const [key, child] of Object.entries(item))
-              collectNumericPlaceholders(child, props[key] ?? (typeof contract?.additionalProperties === 'object' ? contract.additionalProperties : undefined));
-          }
-        };
-        collectNumericPlaceholders(masked, schema as Schema);
-        const normalized = normalizeReferences(masked, addVault('evidence', vault));
-        return JSON.stringify(normalized);
-      }
       return JSON.stringify(prepared);
+      } finally {
+        metrics.evidenceMaskingMs += performance.now() - startedAt;
+      }
     },
     async invoke<T>(
       model: ModelRunnable<T>,
@@ -400,6 +425,7 @@ export function createPrivacyGateway(
       purpose: string,
       snapshot: RuntimeModelSnapshot,
     ): Promise<T> {
+      const privacyStartedAt = performance.now();
       const providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider, snapshot.ollamaUrl));
       metrics.providerTrust = providerTrust;
       const decision = resolvePrivacyDecision(
@@ -457,6 +483,7 @@ export function createPrivacyGateway(
       });
       const safe = safelyRedact(prepare(input), vault);
       const normalized = normalizeReferences(safe, addVault(purpose, vault));
+      metrics.promptProtectionMs += performance.now() - privacyStartedAt;
       return model.invoke(normalized, options);
     },
     restoreForTool(value: unknown, schema?: unknown): unknown {
@@ -465,6 +492,7 @@ export function createPrivacyGateway(
           [...(vaults.get(purpose) ?? [])].flatMap((vault) => [...(vaultState.get(vault)?.mappings ?? [])]),
         ),
       );
+      for (const [reference, original] of typedReferences) mappings.set(reference, original);
       const restoreTypes = (item: unknown, contract?: Schema): unknown => {
         const type = contract?.type;
         const numeric = type === 'number' || type === 'integer' ||
@@ -499,6 +527,7 @@ export function createPrivacyGateway(
       vaults.clear();
       protocolValues.clear();
       numericPlaceholders.clear();
+      typedReferences.clear();
       referencesByValue.clear();
       vaultState = new WeakMap();
       maskTextVault = undefined;

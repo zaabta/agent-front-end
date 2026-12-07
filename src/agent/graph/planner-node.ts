@@ -32,6 +32,49 @@ const evidenceAssessmentSchema = z.object({
   gaps: z.array(z.string().max(300)).max(8),
 });
 
+function resultSummary(evidence: CachedToolEvidence) {
+  const data = evidence.data as any;
+  if (evidence.toolId !== 'semantic_query') return undefined;
+  const query = data?.query ?? {};
+  const firstRow = Array.isArray(data?.data) ? data.data[0] : undefined;
+  const member = (value: unknown) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*$/.test(value)
+    ? value
+    : undefined;
+  return {
+    executionStatus: ['completed', 'invalid'].includes(data?.execution?.status) ? data.execution.status : 'unknown',
+    ...(data?.execution?.error && typeof data.execution.error === 'object' ? {
+      queryError: {
+        code: typeof data.execution.error.code === 'string' ? data.execution.error.code : 'SEMANTIC_QUERY_INVALID',
+        ...(typeof data.execution.error.fieldPath === 'string' ? { fieldPath: data.execution.error.fieldPath } : {}),
+        message: typeof data.execution.error.message === 'string' ? data.execution.error.message.slice(0, 300) : 'Cube rejected the query.',
+      },
+    } : {}),
+    resultRowCount: Array.isArray(data?.data) ? data.data.length : null,
+    resultMembers: firstRow && typeof firstRow === 'object' ? Object.keys(firstRow).map(member).filter(Boolean) : [],
+    measures: Array.isArray(query.measures) ? query.measures.map(member).filter(Boolean) : [],
+    dimensions: Array.isArray(query.dimensions) ? query.dimensions.map(member).filter(Boolean) : [],
+    timeDimensions: Array.isArray(query.timeDimensions) ? query.timeDimensions.map((item: any) => ({
+      dimension: member(item?.dimension) ?? null,
+      granularity: typeof item?.granularity === 'string' ? item.granularity : null,
+      hasDateRange: item?.dateRange !== undefined,
+      comparisonRangeCount: Array.isArray(item?.compareDateRange) ? item.compareDateRange.length : 0,
+    })) : [],
+    filters: Array.isArray(query.filters) ? query.filters.map((filter: any) => ({
+      member: member(filter?.member) ?? null,
+      operator: typeof filter?.operator === 'string' ? filter.operator : null,
+    })) : [],
+    comparisonRangeCount: Array.isArray(query.compareDateRange) ? query.compareDateRange.length :
+      ((query.timeDimensions as Array<{ compareDateRange?: unknown[] }> | undefined) ?? []).reduce((count, item) => count + (item.compareDateRange?.length ?? 0), 0),
+  };
+}
+
+function safeSummaryStrings(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(safeSummaryStrings);
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, item]) => [key, ...safeSummaryStrings(item)]);
+}
+
 export const planSchema = z.object({
   operation: z.enum(['respond', 'retrieve', 'registered_tool', 'sequence', 'clarify']),
   query: z.string().max(600).optional(),
@@ -64,6 +107,7 @@ export type PlannerState = {
   runtime: { planner: RuntimeModelSnapshot };
   catalog: ToolCatalogEntry[];
   toolEvidence?: CachedToolEvidence[];
+  semanticDiscovery?: unknown;
   pendingToolCall?: {
     toolId: string;
     args: Record<string, unknown>;
@@ -102,7 +146,9 @@ export function createPlannerNode(deps: {
     schemaValidationOutcome: string;
   }) => Promise<void> | void;
 }) {
+  let invocation = 0;
   return async (state: PlannerState) => {
+    const iteration = ++invocation;
     deps.privacy.setExecutionStage?.('planner');
     deps.privacy.setDestination(state.runtime.planner);
     await state.progress?.('stage', {
@@ -121,21 +167,40 @@ export function createPlannerNode(deps: {
       input,
       ...(output ? { output } : {}),
     }));
-    const semanticCatalogValues = (state.toolEvidence ?? [])
+    const discoveryData = state.semanticDiscovery ?? (state.toolEvidence ?? [])
       .filter((item) => item.toolId === 'semantic_discover')
-      .flatMap((item) => {
-        const domains = (item.data as { domains?: Array<{ name?: unknown; measures?: Array<Record<string, unknown>>; dimensions?: Array<Record<string, unknown>>; segments?: Array<Record<string, unknown>> }> } | null)?.domains ?? [];
+      .flatMap((item) => item.data ? [item.data] : [])
+      .at(-1);
+    const semanticCatalogValues = [discoveryData]
+      .flatMap((data) => {
+        const domains = (data as { domains?: Array<{ name?: unknown; measures?: Array<Record<string, unknown>>; dimensions?: Array<Record<string, unknown>>; segments?: Array<Record<string, unknown>> }> } | null)?.domains ?? [];
         return domains.flatMap((domain) => [domain.name, ...(domain.measures ?? []), ...(domain.dimensions ?? []), ...(domain.segments ?? [])]
           .flatMap((member) => typeof member === 'string' ? [member] : member && typeof member === 'object'
             ? [(member as Record<string, unknown>).name, (member as Record<string, unknown>).title, (member as Record<string, unknown>).type, (member as Record<string, unknown>).description].filter((value): value is string => typeof value === 'string')
             : []));
       });
+    const recovery = state.recoveryContext as (PlannerState['recoveryContext'] & {
+      validationIssues?: Array<{ path?: unknown; code?: unknown }>;
+    }) | undefined;
     deps.privacy.allowValues([
       ...state.catalog.map((tool) => tool.id),
       ...(state.toolEvidence ?? []).map((item) => item.toolId),
       ...(state.pendingToolCall?.toolId ? [state.pendingToolCall.toolId] : []),
       ...semanticCatalogValues,
+      ...(state.toolEvidence ?? []).flatMap((evidence) => {
+        const summary = resultSummary(evidence);
+        return summary ? safeSummaryStrings(summary) : [];
+      }),
+      ...(typeof recovery?.category === 'string' ? [recovery.category] : []),
+      ...(typeof recovery?.failedToolId === 'string' ? [recovery.failedToolId] : []),
+      ...(recovery?.validationIssues ?? []).flatMap((issue) => [issue.path, issue.code]
+        .filter((value): value is string => typeof value === 'string')),
     ]);
+    const protectedSemanticDiscovery = discoveryData === undefined ? undefined : deps.privacy.protectEvidence(
+      discoveryData,
+      { type: 'object', 'x-sitepilot-security': 'aggregate' },
+      { source: 'registered-tool', classification: 'AGGREGATE' },
+    );
     const selection = state.previousSelection ?? null;
     const previousContext = state.previousContext ?? {};
     const maskedSelection = JSON.stringify(selection);
@@ -150,18 +215,23 @@ export function createPlannerNode(deps: {
       .filter((evidence) =>
         state.catalog.some((tool) => tool.id === evidence.toolId && tool.version === evidence.version),
       )
-      .map(({ toolId, version, input, inputSchema, data, outputSchema, capturedAt, classification }) => ({
-        toolId,
-        version,
-        input: deps.privacy.protectEvidence(input, inputSchema, { source: 'registered-tool', classification }),
-        inputSchema,
-        capturedAt,
-        outputSchema,
-        data: deps.privacy.protectEvidence(data, outputSchema, { source: 'registered-tool', classification }),
-      }));
-    const prompt = buildPlannerPrompt({
+      .map((evidence) => {
+        const summary = resultSummary(evidence);
+        return {
+          toolId: evidence.toolId,
+          version: evidence.version,
+          ...(summary ? { resultSummary: summary } : {}),
+          input: deps.privacy.protectEvidence(evidence.input, evidence.inputSchema, { source: 'registered-tool', classification: evidence.classification }),
+          inputSchema: evidence.inputSchema,
+          capturedAt: evidence.capturedAt,
+          outputSchema: evidence.outputSchema,
+          data: deps.privacy.protectEvidence(evidence.data, evidence.outputSchema, { source: 'registered-tool', classification: evidence.classification }),
+        };
+      });
+    const prompt = `${buildPlannerPrompt({
       catalog,
       compatibleToolEvidence,
+      semanticDiscovery: protectedSemanticDiscovery,
       pendingToolCall,
       recoveryContext: state.recoveryContext,
       conversation,
@@ -169,7 +239,7 @@ export function createPlannerNode(deps: {
       priorContext: maskedPreviousContext,
       memories: state.memories.map((memory) => ({ category: memory.category, content: memory.content })),
       message: maskedMessage,
-    });
+      })}\nFor evidence completeness, use any semantic resultSummary to check whether the executed query covered the requested operation. Protected values are present even when their placeholders are not readable. A queryError means execution failed: correct the reported query field using the discovered catalog and Cube query schema, or stop if the request cannot be expressed. Do not mark failed execution as sufficient. Ask for more data only when the summary shows a missing measure, period, grouping, or filter.`;
     const method = structuredOutputMethod(state.runtime.planner);
     const model = (deps.model ?? createLangGraphModel(state.runtime.planner)).withStructuredOutput(
       planSchema,
@@ -202,6 +272,25 @@ export function createPlannerNode(deps: {
       throw error;
     }
     const plan = validated.parsed;
+    const selectedToolIds = plan.operation === 'registered_tool'
+      ? (plan.toolId ? [plan.toolId] : [])
+      : plan.operation === 'sequence'
+        ? (plan.steps ?? []).filter((step) => step.operation === 'registered_tool').flatMap((step) => step.toolId ? [step.toolId] : [])
+        : [];
+    const discoveryDomains = (discoveryData as { domains?: unknown[] } | undefined)?.domains;
+    console.info(JSON.stringify({
+      event: 'agent_planner_decision',
+      requestId: state.requestId,
+      iteration,
+      availableToolIds: state.catalog.map(({ id }) => id),
+      operation: plan.operation,
+      selectedToolIds,
+      semanticDiscoveryAvailable: Boolean(discoveryDomains?.length),
+      semanticDiscoveryDomainCount: discoveryDomains?.length ?? 0,
+      schemaValidationOutcome: 'valid',
+      structuredOutputAttempts: validated.attempts,
+      latencyMs: Math.round(performance.now() - startedAt),
+    }));
     await deps.onDiagnostic?.({
       requestId: state.requestId,
       tenantId: state.principal.tenantId,
@@ -210,14 +299,6 @@ export function createPlannerNode(deps: {
       ...(plan.operation === 'registered_tool' && plan.toolId ? { selectedToolId: plan.toolId } : {}),
       schemaValidationOutcome: 'valid',
     });
-    const selectedToolIds =
-      plan.operation === 'registered_tool'
-        ? [plan.toolId]
-        : plan.operation === 'sequence'
-          ? (plan.steps ?? [])
-              .filter((step) => step.operation === 'registered_tool')
-              .map((step) => step.toolId)
-          : [];
     if (plan.operation === 'registered_tool' && !plan.toolId)
       throw new AgentRequestFailure('INVALID_MODEL_OUTPUT');
     if (selectedToolIds.some((id) => !id || !state.catalog.some((tool) => tool.id === id)))

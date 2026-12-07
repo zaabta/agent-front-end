@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AgentService } from '../src/agent/agent.service.js';
+import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
 
 test('LangGraph SSE emits only the assembled answer and persists the same final result', async () => {
   const service = Object.create(AgentService.prototype) as any;
@@ -61,6 +62,42 @@ test('LangGraph SSE emits only the assembled answer and persists the same final 
   assert.deepEqual((events.find((event) => event.name === 'done')?.data.evidenceReferences as any[])[0]?.citationIds, ['C1']);
   assert.equal((persisted[0] as unknown[])[2], result.answer);
   assert.deepEqual((persisted[0] as unknown[])[8], result.evidenceReferences);
+});
+
+test('LangGraph SSE emits the restored final answer rather than protected-value references', async () => {
+  const service = Object.create(AgentService.prototype) as any;
+  const principal = { userId: 'user-a', tenantId: 'tenant-a', authMethod: 'jwt' as const };
+  const privacy = createPrivacyGateway();
+  privacy.setDestination({ provider: 'openai' } as any);
+  const protectedValue = privacy.protectEvidence(
+    { total: '200000' },
+    { type: 'object', 'x-sitepilot-security': 'aggregate', properties: { total: { type: 'number' } } },
+  );
+  const reference = JSON.parse(protectedValue).total;
+  const events: Array<{ name: string; data: Record<string, unknown> }> = [];
+  service.activeRuns = { bindConversation() {}, beginFinalization() {} };
+  service.beginTurn = async () => ({
+    conversationId: 'conversation-a', assistantMessageId: 'message-a',
+    prompt: [{ role: 'user', content: 'total?' }], preserveConversationContext: false,
+  });
+  service.updateAssistantStage = async () => undefined;
+  service.conversationContext = { setPendingToolCall: async () => undefined };
+  service.saveAssistant = async () => undefined;
+  service.finishAssistantTurn = async () => undefined;
+  service.createGraph = () => ({
+    invoke: async () => ({
+      answer: privacy.restoreForAnswer(`Total: ${reference}`), sources: [], evidenceReferences: [],
+      toolsCalled: ['semantic_query'], citationValidation: 'valid', verificationStatus: 'not_required',
+      executionStatus: 'completed', outcome: 'success', requestId: 'request-a', llmCalls: 2,
+    }),
+  });
+  await (service as any).streamLangGraph(
+    'total?', undefined, new AbortController().signal,
+    async (name: string, data: Record<string, unknown>) => events.push({ name, data }),
+    principal, 'run-a', { provider: 'openai', model: 'gpt-test', ollamaThink: false },
+  );
+  assert.equal(events.find((event) => event.name === 'text-delta')?.data.text, 'Total: 200000');
+  assert.ok(!events.some((event) => String(event.data.text).includes('⟦VALUE:')));
 });
 
 test('LangGraph SSE failure marks the assistant turn failed and emits no completion', async () => {

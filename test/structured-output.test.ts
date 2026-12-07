@@ -44,3 +44,18 @@ test('does not retry a non-validation provider failure', async () => {
   }));
   assert.equal(calls, 1);
 });
+
+test('schema recovery includes the schema-owned alternatives for invalid enum values', async () => {
+  const messages: unknown[][] = [];
+  const result = await invokeStructuredOutput({
+    node: 'planner', schemaName: 'planSchema',
+    schema: z.object({ operation: z.enum(['respond', 'registered_tool', 'sequence']) }),
+    runtime, requestId: 'request-enum', messages: [],
+    invoke: async (input) => {
+      messages.push(input);
+      return { parsed: messages.length === 1 ? { operation: 'semantic_query' } : { operation: 'registered_tool' } };
+    },
+  });
+  assert.equal(result.parsed.operation, 'registered_tool');
+  assert.match(String((messages[1]!.at(-1) as any).content), /expectedValues.*respond.*registered_tool.*sequence/);
+});

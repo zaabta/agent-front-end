@@ -87,6 +87,8 @@ export function createEvidencePreparationNodes(deps: { resolveDocumentClassifica
       requestId: state.requestId,
       route: state.route,
       readiness: prepared.readiness,
+      authorizationReadiness: prepared.readiness,
+      completenessAssessment: state.plan?.evidenceAssessment?.status ?? 'not_assessed',
       acceptedEvidenceCount: prepared.readiness === 'authorized' ? state.evidence!.items.filter((item) => item.type !== 'conversation-context').length : 0,
       rejectedEvidenceCount: prepared.readiness === 'invalid' ? state.evidence!.items.filter((item) => item.type !== 'conversation-context').length : 0,
       rejectionReasons: prepared.issues,

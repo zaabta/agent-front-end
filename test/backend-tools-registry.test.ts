@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools, retryTransientCustomGet } from '../src/agent/tools/backend-tools.js';
-import { validateSemanticDatabaseTarget } from '../src/agent/semantic/semantic-analytics.service.js';
+import { SemanticAnalyticsService, validateSemanticDatabaseTarget } from '../src/agent/semantic/semantic-analytics.service.js';
 import { CustomToolError } from '../src/agent/tools/custom-http-tool.js';
-import { createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
+import { builtinToolSchemas, createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
 import { decryptCredential, encryptCredential } from '../src/llm-admin/provider-credentials.js';
 
@@ -128,7 +128,12 @@ test('custom JSON Schema rejects missing required arguments before HTTP executio
       restore: (value) => value,
     },
   );
-  assert.deepEqual(result, { status: 'invalid', missingFields: ['year', 'month'] });
+  assert.deepEqual(result, {
+    status: 'invalid', missingFields: ['year', 'month'], validationIssues: [
+      { path: 'year', code: 'invalid_type', reason: 'Invalid input: expected number, received undefined' },
+      { path: 'month', code: 'invalid_type', reason: 'Invalid input: expected number, received undefined' },
+    ],
+  });
   assert.equal(executionCount, 0);
 });
 
@@ -171,6 +176,58 @@ test('isolated semantic capability exposes only the generic semantic tools', asy
       restore: (value) => value,
     },
   ), /REGISTERED_TOOL_UNAUTHORIZED/);
+});
+
+test('semantic comparison schema follows Cube timeDimension semantics', () => {
+  const schema = builtinToolSchemas.semantic_query.shape.query;
+  assert.equal(schema.safeParse({ timeDimensions: [{
+    dimension: 'DailyReports.reportDate',
+    compareDateRange: [['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30']],
+  }] }).success, true);
+  assert.equal(schema.safeParse({ compareDateRange: [['2026-10-01', '2026-10-31']] }).success, false);
+});
+
+test('Cube HTTP 400 becomes sanitized recoverable semantic query evidence', async () => {
+  const service = new SemanticAnalyticsService() as any;
+  service.server = {};
+  service.secret = 'test-secret';
+  service.databaseName = 'atomic_ai_test';
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body?: any }> = [];
+  globalThis.fetch = async (input: any, init?: any) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(init.body).query : undefined;
+    requests.push({ url, body });
+    if (url.endsWith('/meta')) return new Response(JSON.stringify({ cubes: [{
+      name: 'DailyReports',
+      measures: [{ name: 'DailyReports.reportCount', title: 'Report count', type: 'number' }],
+      dimensions: [{ name: 'DailyReports.reportDate', title: 'Report date', type: 'time' }],
+    }] }), { status: 200 });
+    return new Response(JSON.stringify({
+      error: 'Invalid query field timeDimensions[0].compareDateRange for value "2026-11-30"; SELECT secret FROM private_table',
+    }), { status: 400 });
+  };
+  try {
+    const result = await service.query({
+      measures: ['DailyReports.reportCount'],
+      timeDimensions: [{ dimension: 'DailyReports.reportDate', compareDateRange: [
+        ['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30'],
+      ] }],
+    });
+    assert.equal(result.execution.status, 'invalid');
+    assert.equal(result.execution.error.code, 'SEMANTIC_QUERY_INVALID');
+    assert.equal(result.execution.error.fieldPath, 'timeDimensions[0].compareDateRange');
+    assert.doesNotMatch(JSON.stringify(result), /2026-11-30|SELECT secret|private_table/);
+    assert.deepEqual(requests[1]?.body, {
+      measures: ['DailyReports.reportCount'],
+      timeDimensions: [{ dimension: 'DailyReports.reportDate', compareDateRange: [
+        ['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30'],
+      ] }],
+      limit: 20,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('semantic database target requires a configured PostgreSQL host and database', () => {
@@ -368,7 +425,7 @@ test('owner-created full-endpoint tools generate parameter schemas and encrypt o
     assert.equal(decryptCredential(stored.secrets[0]), 'test-secret-value-123');
     assert.equal(stored.secrets[0].ciphertext.includes('test-secret-value-123'), false);
     assert.deepEqual(
-      (tools as any).redactCredential({ response: 'echo test-secret-value-123' }, 'test-secret-value-123'),
+      (tools as any).executor.redactCredential({ response: 'echo test-secret-value-123' }, 'test-secret-value-123'),
       { response: 'echo [redacted]' },
     );
     assert.equal(result.authSecretConfigured, true);

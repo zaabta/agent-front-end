@@ -20,9 +20,12 @@ function diagnostic(value: unknown) {
 }
 
 function validationIssues(error: z.ZodError) {
-  return error.issues.slice(0, 12).map(({ path, code }) => ({
-    path: path.map((part) => typeof part === 'number' ? '[]' : typeof part === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(part) ? part : '*').join('.'),
-    code,
+  return error.issues.slice(0, 12).map((issue) => ({
+    path: issue.path.map((part) => typeof part === 'number' ? '[]' : typeof part === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(part) ? part : '*').join('.'),
+    code: issue.code,
+    ...(issue.code === 'invalid_value' && 'values' in issue && Array.isArray(issue.values)
+      ? { expectedValues: issue.values.filter((value): value is string => typeof value === 'string').slice(0, 16) }
+      : {}),
   }));
 }
 

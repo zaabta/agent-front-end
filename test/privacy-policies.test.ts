@@ -38,13 +38,14 @@ test('privacy policy selectors match tenant, source, classification, and provide
         source: 'structured',
         providerTrust: 'EXTERNAL',
         tenantId: 'tenant-a',
+        fieldPath: 'measure.total',
       },
     ],
   });
   assert.equal(
     effectivePrivacyAction(
       'AGGREGATE',
-      { source: 'structured', providerTrust: 'EXTERNAL', tenantId: 'tenant-a' },
+      { source: 'structured', providerTrust: 'EXTERNAL', tenantId: 'tenant-a', fieldPath: 'measure.total' },
       policy.rules,
     ),
     'ALLOW',
@@ -176,6 +177,7 @@ test('retrieved document classification propagates to every chunk evidence item'
     toolResults: [
       {
         name: 'documentSearch',
+        kind: 'documents',
         result: {
           hits: [
             {

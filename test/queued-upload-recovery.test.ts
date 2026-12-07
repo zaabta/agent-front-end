@@ -45,7 +45,7 @@ test('duplicate upload restores only an absent authorized queued job with its st
           enqueued.push({ data, id });
         },
       } as any,
-      {} as any,
+      { provider: (value: string) => value } as any,
     );
     await (service as any).recoverQueuedUpload('document', 'tenant', 'user', 'version');
     assert.equal(enqueued.length, scenario === 'missing' ? 1 : 0, scenario);

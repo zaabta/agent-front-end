@@ -40,6 +40,45 @@ const allowedRelations = new Set([
   'report_assistant.reports',
 ]);
 
+const cubeQueryFields = new Set(['measures', 'dimensions', 'segments', 'timeDimensions', 'filters', 'order', 'limit']);
+
+export function semanticQueryShape(query: Record<string, unknown>) {
+  const timeDimensions = Array.isArray(query.timeDimensions) ? query.timeDimensions as Array<Record<string, unknown>> : [];
+  const filters = Array.isArray(query.filters) ? query.filters as Array<Record<string, unknown>> : [];
+  return {
+    measures: Array.isArray(query.measures) ? query.measures : [],
+    dimensions: Array.isArray(query.dimensions) ? query.dimensions : [],
+    segments: Array.isArray(query.segments) ? query.segments : [],
+    timeDimensions: timeDimensions.map(({ dimension, granularity, dateRange, compareDateRange }) => ({
+      dimension,
+      ...(granularity ? { granularity } : {}),
+      hasDateRange: dateRange !== undefined,
+      comparisonRangeCount: Array.isArray(compareDateRange) ? compareDateRange.length : 0,
+    })),
+    filters: filters.map(({ member, operator }) => ({ member, operator })),
+    order: Object.entries((query.order ?? {}) as Record<string, unknown>).map(([member, direction]) => ({ member, direction })),
+    limit: query.limit,
+  };
+}
+
+function cubeErrorDetails(body: string) {
+  let raw = '';
+  try {
+    const parsed = JSON.parse(body);
+    raw = typeof parsed?.error === 'string' ? parsed.error
+      : typeof parsed?.message === 'string' ? parsed.message : '';
+  } catch { /* Non-JSON error bodies are not safe diagnostics. */ }
+  const field = raw.match(/\b(measures|dimensions|segments|timeDimensions|filters|order|limit)(?:\[\d+\])?(?:\.[A-Za-z][A-Za-z0-9_]*)?/i)?.[0];
+  const fieldPath = field && cubeQueryFields.has(field.split(/[.[]/, 1)[0]!) ? field.slice(0, 120) : undefined;
+  const normalized = raw.toLowerCase();
+  const message = /operator/.test(normalized) ? 'Cube rejected an unsupported filter operator.'
+    : /member/.test(normalized) ? 'Cube rejected a semantic member.'
+      : /date|time|granular/.test(normalized) ? 'Cube rejected time-dimension configuration.'
+        : /field|property|unexpected|unsupported/.test(normalized) ? 'Cube rejected an unsupported query field.'
+          : 'Cube rejected the query.';
+  return { fieldPath, message };
+}
+
 @Injectable()
 export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
   private server?: CubeServer;
@@ -165,6 +204,21 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async query(query: Record<string, unknown>) {
+    const queryShape = semanticQueryShape(query);
+    const invalid = (code: string, details?: { fieldPath?: string; message?: string }) => ({
+      data: [] as unknown[],
+      annotation: {},
+      query: queryShape,
+      source: { system: 'Atomic PostgreSQL', database: this.databaseName },
+      execution: {
+        status: 'invalid' as const,
+        error: {
+          code,
+          ...(details?.fieldPath ? { fieldPath: details.fieldPath } : {}),
+          message: details?.message ?? 'The semantic query was rejected; correct its fields and try again.',
+        },
+      },
+    });
     const domains = await this.discover();
     const members = [
       ...((query.measures as string[] | undefined) ?? []),
@@ -175,16 +229,25 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
       ...Object.keys((query.order as Record<string, unknown> | undefined) ?? {}),
     ];
     const memberDomains = new Set(members.map((member) => member.split('.')[0]));
-    if (memberDomains.size > 1) throw new Error('SEMANTIC_CROSS_DOMAIN_JOIN_UNVERIFIED');
+    if (memberDomains.size > 1) return invalid('SEMANTIC_CROSS_DOMAIN_JOIN_UNVERIFIED');
     for (const member of members) {
       const known = domains.domains.some((cube) => [...cube.measures, ...cube.dimensions, ...cube.segments].some((item) => item.name === member));
-      if (!known) throw new Error('SEMANTIC_MEMBER_UNAVAILABLE');
+      if (!known) return invalid('SEMANTIC_MEMBER_UNAVAILABLE', { fieldPath: member });
     }
     if (members.includes('DailyReports.metraj') && !this.hasCompatibleUnit(query))
-      throw new Error('SEMANTIC_QUANTITY_REQUIRES_ONE_UNIT');
+      return invalid('SEMANTIC_QUANTITY_REQUIRES_ONE_UNIT', { fieldPath: 'DailyReports.unit' });
     const safeQuery = { ...query, limit: Math.min(100, Math.max(1, Number(query.limit) || 20)) };
     const startedAt = performance.now();
-    const result = await this.request<{ data?: unknown[]; annotation?: unknown }>('/load', safeQuery);
+    let result: { data?: unknown[]; annotation?: unknown };
+    try {
+      result = await this.request<{ data?: unknown[]; annotation?: unknown }>('/load', safeQuery);
+    } catch (error) {
+      if (!(error instanceof SemanticCubeQueryError)) throw error;
+      return invalid('SEMANTIC_QUERY_INVALID', {
+        ...error.details,
+        message: `Cube rejected the query.${error.details.fieldPath ? ` Invalid field: ${error.details.fieldPath}.` : ''} ${error.details.message}`,
+      });
+    }
     const data = result.data ?? [];
     return {
       data,
@@ -210,7 +273,11 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
       ...(query === undefined ? {} : { body: JSON.stringify({ query }) }),
       signal: AbortSignal.timeout(20_000),
     });
-    if (!response.ok) throw new Error(`SEMANTIC_QUERY_FAILED_${response.status}`);
+    if (!response.ok) {
+      const body = await response.text();
+      if (endpoint === '/load' && response.status === 400) throw new SemanticCubeQueryError(cubeErrorDetails(body));
+      throw new Error(`SEMANTIC_QUERY_FAILED_${response.status}`);
+    }
     return await response.json() as T;
   }
 
@@ -280,5 +347,11 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     } finally {
       await pool.end();
     }
+  }
+}
+
+class SemanticCubeQueryError extends Error {
+  constructor(readonly details: ReturnType<typeof cubeErrorDetails>) {
+    super('SEMANTIC_QUERY_INVALID');
   }
 }
