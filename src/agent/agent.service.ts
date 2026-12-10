@@ -22,6 +22,7 @@ import type { CachedToolEvidence } from './tools/tool-registry.js';
 import type { Prisma } from '@prisma/client';
 import { loadPrivacyPolicyConfig } from '../privacy/privacy-policies.js';
 import { SemanticAnalyticsService } from './semantic/semantic-analytics.service.js';
+import { AtomicSqlAnalyticsService } from './semantic/atomic-sql-analytics.service.js';
 import { LLM_ROLE } from '../llm-admin/llm-admin.constants.js';
 
 export interface VerifiedSource {
@@ -83,6 +84,7 @@ export class AgentService implements OnModuleDestroy {
     @Optional() @Inject(ConversationContextService) conversationContext?: ConversationContextService,
     @Optional() @Inject(UserMemoryService) userMemory?: UserMemoryService,
     @Optional() @Inject(SemanticAnalyticsService) private readonly semanticAnalytics?: SemanticAnalyticsService,
+    @Optional() @Inject(AtomicSqlAnalyticsService) private readonly atomicSqlAnalytics?: AtomicSqlAnalyticsService,
   ) {
     this.typegraph = typegraph;
     this.structuredData = structuredData;
@@ -285,6 +287,7 @@ export class AgentService implements OnModuleDestroy {
       }).then(() => undefined),
       backendTools: this.backendTools,
       semanticAnalytics: config.semanticDatabaseUrl ? this.semanticAnalytics : undefined,
+      atomicSqlAnalytics: config.semanticDatabaseUrl ? this.atomicSqlAnalytics : undefined,
       capabilities,
       onToolAudit: (action, details) => this.prisma.auditLog.create({
         data: { tenantId: principal.tenantId, userId: principal.userId, action, details: details as Prisma.InputJsonValue },
@@ -749,7 +752,7 @@ export class AgentService implements OnModuleDestroy {
       const capturedAt = typeof evidence.capturedAt === 'string' ? Date.parse(evidence.capturedAt) : NaN;
       const semanticTool = Boolean(config.semanticDatabaseUrl) &&
         typeof evidence.toolId === 'string' &&
-        ['semantic_discover', 'semantic_query', 'semantic_explain'].includes(evidence.toolId);
+        ['semantic_discover', 'semantic_query', 'semantic_explain', 'sql_analytics'].includes(evidence.toolId);
       if (
         typeof evidence.toolId !== 'string' ||
         (!/^custom_[a-z0-9_-]{1,64}$/.test(evidence.toolId) && !semanticTool) ||
@@ -788,7 +791,7 @@ export class AgentService implements OnModuleDestroy {
     toolEvidence: CachedToolEvidence[],
   ) {
     try {
-      await this.conversationContext.setToolEvidence(conversationId, principal, toolEvidence);
+      await this.conversationContext.setToolEvidence(conversationId, principal, this.parseToolEvidence(toolEvidence));
     } catch (error) {
       if (
         error instanceof Error &&

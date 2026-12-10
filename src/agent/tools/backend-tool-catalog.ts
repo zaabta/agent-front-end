@@ -87,7 +87,13 @@ export class BackendToolCatalog {
         .map((tool: any) => ({ id: mcpToolId(profile.id, tool.name),
           description: `MCP server ${profile.id}: ${String(tool.description ?? tool.name).slice(0, 500)}`,
           input: tool.inputSchema, readOnly: false, source: 'MCP_CLIENT' })));
-    return [...built, ...custom, ...mcp];
+    const entries = [...built, ...custom, ...mcp];
+    const catalog: typeof entries = [];
+    for (const tool of entries) {
+      if (catalog.length >= 48) break;
+      if (Buffer.byteLength(JSON.stringify([...catalog, tool]), 'utf8') <= 24_000) catalog.push(tool);
+    }
+    return catalog;
   }
 
   async hasEnabledTools(principal: AuthPrincipal) {

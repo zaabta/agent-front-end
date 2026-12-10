@@ -3,10 +3,12 @@ import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Pool } from 'pg';
 import type { Express } from 'express';
 import { config } from '../../config.js';
+import { ATOMIC_SQL_RELATIONS } from './atomic-sql-business-context.js';
 
 type CubeServer = { initApp(app: Express): Promise<void>; beforeShutdown(): Promise<void>; shutdown(): Promise<void> };
-type CubeMember = { name: string; type: string; title: string; description?: string };
+type CubeMember = { name: string; type: string; title: string; description?: string; meta?: Record<string, unknown> };
 type CubeMeta = { cubes?: Array<{ name: string; measures?: CubeMember[]; dimensions?: CubeMember[]; segments?: CubeMember[] }> };
+export type SemanticCatalog = Awaited<ReturnType<SemanticAnalyticsService['discover']>>;
 
 const trustedDatabaseTargets = new Set([
   'localhost:5432/atomic_ai_test',
@@ -28,17 +30,50 @@ export function validateSemanticDatabaseTarget(connectionString: string) {
   return database;
 }
 
-const allowedRelations = new Set([
-  'public.attendance_devamsiz_deliveries',
-  'public.attendance_devamsiz_runs',
-  'public.attendance_notification_recipients',
-  'public.attendance_recipient_assignments',
-  'public.daily_reports',
-  'public.departments',
-  'public.fm_monthly_records',
-  'public.personnel',
-  'report_assistant.reports',
-]);
+export async function assertRestrictedSemanticDatabaseRole(connectionString: string, expectedDatabase: string) {
+  const pool = new Pool({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 5000, max: 1 });
+  try {
+    await pool.query('BEGIN READ ONLY');
+    const role = await pool.query(`
+      SELECT current_database() AS database, r.rolsuper, r.rolcreatedb, r.rolcreaterole,
+             r.rolreplication, r.rolbypassrls, r.rolinherit,
+             EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) AS has_role_memberships,
+             pg_has_role(current_user, 'pg_read_all_data', 'MEMBER') AS broad_read,
+             pg_has_role(current_user, 'pg_write_all_data', 'MEMBER') AS broad_write
+      FROM pg_roles r WHERE r.rolname = current_user
+    `);
+    const current = role.rows[0];
+    if (!current || current.database !== expectedDatabase || current.rolsuper || current.rolcreatedb ||
+        current.rolcreaterole || current.rolreplication || current.rolbypassrls || current.rolinherit || current.has_role_memberships ||
+        current.broad_read || current.broad_write)
+      throw new Error('SEMANTIC_DATABASE_ROLE_TOO_PRIVILEGED');
+    const access = await pool.query(`
+      SELECT n.nspname || '.' || c.relname AS relation,
+        has_table_privilege(current_user, c.oid, 'SELECT') OR has_any_column_privilege(current_user, c.oid, 'SELECT') AS readable,
+        has_table_privilege(current_user, c.oid, 'INSERT') OR has_any_column_privilege(current_user, c.oid, 'INSERT') OR
+        has_table_privilege(current_user, c.oid, 'UPDATE') OR has_any_column_privilege(current_user, c.oid, 'UPDATE') OR
+        has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE') OR
+        has_table_privilege(current_user, c.oid, 'REFERENCES') OR has_table_privilege(current_user, c.oid, 'TRIGGER') AS writable
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'report_assistant') AND c.relkind IN ('r', 'v', 'm', 'p')
+    `);
+    for (const item of access.rows) {
+      if ((item.readable || item.writable) && (!allowedRelations.has(item.relation) || item.writable))
+        throw new Error('SEMANTIC_DATABASE_GRANTS_OUT_OF_SCOPE');
+    }
+    const required = ATOMIC_SQL_RELATIONS;
+    if (required.some((relation) => !access.rows.some((row) => row.relation === relation && row.readable)))
+      throw new Error('SEMANTIC_DATABASE_READ_GRANTS_MISSING');
+    await pool.query('COMMIT');
+  } catch (error) {
+    await pool.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    await pool.end();
+  }
+}
+
+const allowedRelations = new Set<string>(ATOMIC_SQL_RELATIONS);
 
 const cubeQueryFields = new Set(['measures', 'dimensions', 'segments', 'timeDimensions', 'filters', 'order', 'limit']);
 
@@ -100,7 +135,7 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     if (!databaseUrl) return;
     const database = validateSemanticDatabaseTarget(databaseUrl);
     this.databaseName = decodeURIComponent(database.pathname.slice(1));
-    await this.assertRestrictedRole(database.toString(), this.databaseName);
+    await assertRestrictedSemanticDatabaseRole(database.toString(), this.databaseName);
 
     if (process.env.CUBEJS_DB_TYPE && process.env.CUBEJS_DB_TYPE !== 'postgres')
       throw new Error('CUBEJS_DB_TYPE_CONFLICT');
@@ -179,9 +214,9 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     return {
       domains: selected.map(({ name, measures = [], dimensions = [], segments = [] }) => ({
         name,
-        measures: measures.map(({ name, title, type, description }) => ({ name, title, type, description })),
-        dimensions: dimensions.map(({ name, title, type, description }) => ({ name, title, type, description })),
-        segments: segments.map(({ name, title, type, description }) => ({ name, title, type, description })),
+        measures: measures.map(({ name, title, type, description, meta }) => ({ name, title, type, description, meta })),
+        dimensions: dimensions.map(({ name, title, type, description, meta }) => ({ name, title, type, description, meta })),
+        segments: segments.map(({ name, title, type, description, meta }) => ({ name, title, type, description, meta })),
       })),
       unsupported: {
         absenceEvents: 'Atomic fetches absence rows from TCentral but does not persist a complete normalized event table. DevamsizRuns and DevamsizDeliveryGroups expose only persisted run counts and notification snapshots; they cannot answer unique absent-person/day, recurrence, or absence-rate questions.',
@@ -194,16 +229,16 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async explain(member: string) {
-    const catalog = await this.discover();
-    const found = catalog.domains.flatMap((cube) => [...cube.measures, ...cube.dimensions, ...cube.segments])
+  async explain(member: string, catalog?: SemanticCatalog) {
+    const resolvedCatalog = catalog ?? await this.discover();
+    const found = resolvedCatalog.domains.flatMap((cube) => [...cube.measures, ...cube.dimensions, ...cube.segments])
       .find((item) => item.name === member);
     return found
       ? { ...found, source: 'Atomic PostgreSQL semantic model', calculation: found.description ?? 'Stored Atomic source field.' }
       : { status: 'unsupported', member };
   }
 
-  async query(query: Record<string, unknown>) {
+  async query(query: Record<string, unknown>, catalog?: SemanticCatalog) {
     const queryShape = semanticQueryShape(query);
     const invalid = (code: string, details?: { fieldPath?: string; message?: string }) => ({
       data: [] as unknown[],
@@ -219,7 +254,7 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
         },
       },
     });
-    const domains = await this.discover();
+    const domains = catalog ?? await this.discover();
     const members = [
       ...((query.measures as string[] | undefined) ?? []),
       ...((query.dimensions as string[] | undefined) ?? []),
@@ -242,11 +277,21 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     try {
       result = await this.request<{ data?: unknown[]; annotation?: unknown }>('/load', safeQuery);
     } catch (error) {
-      if (!(error instanceof SemanticCubeQueryError)) throw error;
-      return invalid('SEMANTIC_QUERY_INVALID', {
+      if (error instanceof SemanticCubeQueryError) return invalid('SEMANTIC_QUERY_INVALID', {
         ...error.details,
         message: `Cube rejected the query.${error.details.fieldPath ? ` Invalid field: ${error.details.fieldPath}.` : ''} ${error.details.message}`,
       });
+      return {
+        data: [], annotation: {}, query: safeQuery,
+        source: { system: 'Atomic PostgreSQL', database: this.databaseName },
+        execution: {
+          status: 'failed' as const,
+          error: {
+            code: error instanceof Error && error.name === 'TimeoutError' ? 'SEMANTIC_QUERY_TIMEOUT' : 'SEMANTIC_QUERY_UNAVAILABLE',
+            message: 'Cube could not complete the query. Retry after checking service availability.',
+          },
+        },
+      };
     }
     const data = result.data ?? [];
     return {
@@ -302,52 +347,6 @@ export class SemanticAnalyticsService implements OnModuleInit, OnModuleDestroy {
     } catch { return false; }
   }
 
-  private async assertRestrictedRole(connectionString: string, expectedDatabase: string) {
-    const pool = new Pool({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 5000, max: 1 });
-    try {
-      await pool.query('BEGIN READ ONLY');
-      const role = await pool.query(`
-        SELECT current_database() AS database, r.rolsuper, r.rolcreatedb, r.rolcreaterole,
-               r.rolreplication, r.rolbypassrls, r.rolinherit,
-               EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) AS has_role_memberships,
-               pg_has_role(current_user, 'pg_read_all_data', 'MEMBER') AS broad_read,
-               pg_has_role(current_user, 'pg_write_all_data', 'MEMBER') AS broad_write
-        FROM pg_roles r WHERE r.rolname = current_user
-      `);
-      const current = role.rows[0];
-      if (!current || current.database !== expectedDatabase || current.rolsuper || current.rolcreatedb ||
-          current.rolcreaterole || current.rolreplication || current.rolbypassrls || current.rolinherit || current.has_role_memberships ||
-          current.broad_read || current.broad_write)
-        throw new Error('SEMANTIC_DATABASE_ROLE_TOO_PRIVILEGED');
-      const access = await pool.query(`
-        SELECT n.nspname || '.' || c.relname AS relation,
-          has_table_privilege(current_user, c.oid, 'SELECT') OR has_any_column_privilege(current_user, c.oid, 'SELECT') AS readable,
-          has_table_privilege(current_user, c.oid, 'INSERT') OR has_any_column_privilege(current_user, c.oid, 'INSERT') OR
-          has_table_privilege(current_user, c.oid, 'UPDATE') OR has_any_column_privilege(current_user, c.oid, 'UPDATE') OR
-          has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE') OR
-          has_table_privilege(current_user, c.oid, 'REFERENCES') OR has_table_privilege(current_user, c.oid, 'TRIGGER') AS writable
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname IN ('public', 'report_assistant') AND c.relkind IN ('r', 'v', 'm', 'p')
-      `);
-      for (const item of access.rows) {
-        if ((item.readable || item.writable) && (!allowedRelations.has(item.relation) || item.writable))
-          throw new Error('SEMANTIC_DATABASE_GRANTS_OUT_OF_SCOPE');
-      }
-      const required = [
-        'report_assistant.reports', 'public.daily_reports', 'public.departments', 'public.fm_monthly_records', 'public.personnel',
-        'public.attendance_devamsiz_deliveries', 'public.attendance_devamsiz_runs',
-        'public.attendance_notification_recipients', 'public.attendance_recipient_assignments',
-      ];
-      if (required.some((relation) => !access.rows.some((row) => row.relation === relation && row.readable)))
-        throw new Error('SEMANTIC_DATABASE_READ_GRANTS_MISSING');
-      await pool.query('COMMIT');
-    } catch (error) {
-      await pool.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      await pool.end();
-    }
-  }
 }
 
 class SemanticCubeQueryError extends Error {

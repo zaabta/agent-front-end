@@ -3,10 +3,16 @@ import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
 import type { TypegraphService } from '../../typegraph/typegraph.service.js';
 import type { BackendTools } from './backend-tools.js';
-import type { SemanticAnalyticsService } from '../semantic/semantic-analytics.service.js';
+import type { SemanticAnalyticsService, SemanticCatalog } from '../semantic/semantic-analytics.service.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
 import { mergeRetrievalEvidence } from '../graph/retrieval-policy.js';
 import { jsonSchema, stripSecurityAnnotations } from './custom-http-tool.js';
+import { semanticQueryToolInputSchema } from '../semantic/semantic.schema.js';
+import type { SemanticCubeQuery } from '../semantic/semantic.schema.js';
+import type { SemanticQueryResult } from '../semantic/semantic.types.js';
+import { createSemanticAnalyticsSubgraph } from '../semantic/semantic-analytics-subgraph.js';
+import type { AtomicSqlAnalyticsService } from '../semantic/atomic-sql-analytics.service.js';
+import { ATOMIC_SQL_BUSINESS_CONTEXT } from '../semantic/atomic-sql-business-context.js';
 
 export const rowFilterSchema = z.object({
   columnName: z.string().min(1).max(250),
@@ -41,27 +47,9 @@ export const builtinToolSchemas = {
     limit: z.number().int().min(1).max(25).optional(),
   }),
   semantic_discover: z.object({ domain: z.enum(['DailyReports', 'FmMonthlyRecords', 'DevamsizRuns', 'DevamsizDeliveryGroups', 'DevamsizRecipientGroups', 'absence']).optional() }),
-  semantic_query: z.object({
-    query: z.object({
-      measures: z.array(z.string().min(1).max(120)).max(12).optional(),
-      dimensions: z.array(z.string().min(1).max(120)).max(12).optional(),
-      segments: z.array(z.string().min(1).max(120)).max(12).optional(),
-      filters: z.array(z.object({
-        member: z.string().min(1).max(120),
-        operator: z.enum(['equals', 'notEquals', 'contains', 'notContains', 'gt', 'gte', 'lt', 'lte']),
-        values: z.array(z.union([z.string().max(250), z.number(), z.boolean()])).min(1).max(20),
-      }).strict()).max(20).optional(),
-      timeDimensions: z.array(z.object({
-        dimension: z.string().min(1).max(120),
-        granularity: z.enum(['day', 'week', 'month', 'quarter', 'year']).optional(),
-        dateRange: z.union([z.string().max(80), z.tuple([z.string().max(40), z.string().max(40)])]).optional(),
-        compareDateRange: z.array(z.tuple([z.string().max(40), z.string().max(40)])).max(4).optional(),
-      }).strict()).max(3).optional(),
-      order: z.record(z.string().max(120), z.enum(['asc', 'desc'])).optional(),
-      limit: z.number().int().min(1).max(100).optional(),
-    }).strict(),
-  }).strict(),
+  semantic_query: semanticQueryToolInputSchema,
   semantic_explain: z.object({ member: z.string().min(1).max(120) }),
+  sql_analytics: z.object({ task: z.string().trim().min(1).max(2000) }).strict(),
 };
 
 export type ToolCatalogEntry = { id: string; description: string; input: unknown; output?: unknown; version?: number; readOnly?: boolean; source?: string };
@@ -76,24 +64,55 @@ export type CachedToolEvidence = {
   invocationId?: string;
   capturedAt: string;
 };
-export type ToolEvidenceResult = { name: string; result: unknown; kind?: 'documents' | 'structured' | 'tool'; classification?: string; version?: number; sourceLimitations?: string[]; input?: unknown; inputSchema?: unknown; outputSchema?: unknown; invocationId?: string; capturedAt?: string };
+export type ToolEvidenceResult = {
+  name: string;
+  result: unknown;
+  kind?: 'documents' | 'structured' | 'tool';
+  classification?: string;
+  execution?: {
+    status: 'completed' | 'invalid' | 'failed';
+    evidence: {
+      execution: 'completed' | 'invalid' | 'failed';
+      authorization: 'authorized' | 'denied' | 'not_applicable';
+      completeness: 'complete' | 'incomplete' | 'not_assessed';
+      intentSatisfied: boolean;
+      answerVerified: 'verified' | 'unverified' | 'not_applicable';
+      reason: string;
+    };
+  };
+  version?: number;
+  sourceLimitations?: string[];
+  input?: unknown;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  invocationId?: string;
+  capturedAt?: string;
+  scope?: { tenantId: string; userId: string };
+};
 export type ToolExecutionResult =
-  | { status: 'executed'; result: ToolEvidenceResult; toolId: string; answerStrategy?: string }
+  | { status: 'executed'; result: ToolEvidenceResult; toolId: string }
   | { status: 'invalid'; missingFields: string[]; validationIssues?: Array<{ path: string; code: string; reason: string }> }
   | { status: 'unavailable' };
 
 export function semanticQueryOutputSchema(result: any) {
   const properties: Record<string, Record<string, unknown>> = {};
+  const contract = (type: string, member: any = {}) => ({
+    type,
+    ...(typeof member?.title === 'string' ? { title: member.title } : {}),
+    ...(typeof member?.meta?.unit === 'string' ? { 'x-sitepilot-unit': member.meta.unit } : {}),
+    ...(Number.isInteger(member?.meta?.precision) ? { 'x-sitepilot-precision': member.meta.precision } : {}),
+    ...(member?.meta?.labels && typeof member.meta.labels === 'object' ? { 'x-sitepilot-labels': member.meta.labels } : {}),
+  });
   for (const member of result?.query?.measures ?? [])
-    if (typeof member === 'string') properties[member] = { type: 'number' };
+    if (typeof member === 'string') properties[member] = contract('number');
   for (const member of result?.query?.dimensions ?? [])
-    if (typeof member === 'string') properties[member] = { type: 'string' };
+    if (typeof member === 'string') properties[member] = contract('string');
   for (const item of result?.query?.timeDimensions ?? [])
-    if (typeof item?.dimension === 'string') properties[item.dimension] = { type: 'string', format: 'date-time' };
+    if (typeof item?.dimension === 'string') properties[item.dimension] = { ...contract('string'), format: 'date-time' };
   for (const [name, member] of Object.entries(result?.annotation?.measures ?? {}) as Array<[string, any]>) {
     const type = String(member?.type).toLowerCase();
     properties[name] = ['number', 'count', 'countdistinct', 'sum', 'avg', 'min', 'max'].includes(type)
-      ? { type: 'number', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
+      ? contract('number', member)
       : { type: 'string' };
   }
   for (const [name, member] of Object.entries({
@@ -102,15 +121,19 @@ export function semanticQueryOutputSchema(result: any) {
   }) as Array<[string, any]>) {
     const type = String(member?.type).toLowerCase();
     properties[name] = type === 'time'
-      ? { type: 'string', format: 'date-time', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
-      : type === 'number' ? { type: 'number', ...(typeof member?.title === 'string' ? { title: member.title } : {}) }
+      ? { ...contract('string', member), format: 'date-time' }
+      : type === 'number' ? contract('number', member)
         : type === 'boolean' ? { type: 'boolean' }
-          : { type: 'string', ...(typeof member?.title === 'string' ? { title: member.title } : {}) };
+          : contract('string', member);
   }
   return {
     type: 'object',
     'x-sitepilot-security': 'aggregate',
-    properties: { data: { type: 'array', items: { type: 'object', properties } } },
+    properties: {
+      data: { type: 'array', items: { type: 'object', properties } },
+      analyticalIntent: { type: 'object', 'x-sitepilot-security': 'aggregate' },
+      analyticalResult: { type: 'object', 'x-sitepilot-security': 'aggregate' },
+    },
   };
 }
 export type ToolExecutionContext = {
@@ -122,12 +145,26 @@ export type ToolExecutionContext = {
   previousSelection?: StructuredSelection;
   maxContextChars: number;
   catalog: ToolCatalogEntry[];
+  semanticCatalog?: SemanticCatalog;
   backendTools?: BackendTools;
   progress?: (event: string, data: Record<string, unknown>) => Promise<void> | void;
   audit?: (action: string, details: Record<string, unknown>) => Promise<void> | void;
   restore: (value: unknown, schema?: unknown) => unknown;
+  runSqlAnalytics?: (task: string) => Promise<unknown>;
 };
 export type PlannedToolSelection = { id: string; args: unknown };
+
+export function sqlAnalyticsEvidence(result: unknown) {
+  const value = result as { columns?: Array<{ name: string; type: string; classification: string }> };
+  const properties = Object.fromEntries((value.columns ?? []).map((column) => [column.name, {
+    type: column.type === 'integer' || column.type === 'number' ? 'number' : column.type === 'boolean' ? 'boolean' : 'string',
+    'x-sitepilot-security': column.classification === 'AGGREGATE' ? 'aggregate' : 'internal',
+  }]));
+  return {
+    name: 'sql_analytics', kind: 'tool' as const, classification: 'AGGREGATE', result,
+    outputSchema: { type: 'object', properties: { rows: { type: 'array', items: { type: 'object', properties } } } },
+  };
+}
 
 type RegisteredTool = {
   id: string;
@@ -136,7 +173,6 @@ type RegisteredTool = {
   description: string;
   source?: string;
   schema: z.ZodTypeAny;
-  answerStrategy?: 'document-inventory' | 'dataset-inventory' | 'structured-rows' | 'semantic-analytics-table';
   authorize: (args: unknown, context: ToolExecutionContext) => boolean;
   execute: (args: any, context: ToolExecutionContext) => Promise<unknown>;
   evidence: (result: unknown, args: unknown, context: ToolExecutionContext) => ToolEvidenceResult;
@@ -196,6 +232,7 @@ export function createAgentToolRegistry(deps: {
   structuredData?: StructuredDataService;
   backendTools?: BackendTools;
   semanticAnalytics?: SemanticAnalyticsService;
+  atomicSqlAnalytics?: AtomicSqlAnalyticsService;
   capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
   executionContext?: { conversationId: string; logicalRequestId: string };
 }) {
@@ -206,7 +243,9 @@ export function createAgentToolRegistry(deps: {
   };
 
   const capabilities = deps.capabilities ?? { semanticAnalytics: true, rag: true, mcp: true, customTools: true };
-  if (deps.semanticAnalytics && capabilities.semanticAnalytics) {
+  const atomicSqlReady = Boolean(deps.atomicSqlAnalytics?.isReady);
+  if (deps.semanticAnalytics && capabilities.semanticAnalytics && !atomicSqlReady) {
+    const semanticSubgraph = createSemanticAnalyticsSubgraph(deps.semanticAnalytics);
     register({
       id: 'semantic_discover',
       source: 'semantic',
@@ -216,7 +255,7 @@ export function createAgentToolRegistry(deps: {
       authorize: (_args, context) => scoped(context) && Boolean(context.audit),
       execute: async ({ domain }, context) => {
         await context.audit!('AI_SEMANTIC_DISCOVER', { requestId: context.requestId, domain: domain ?? 'all' });
-        return deps.semanticAnalytics!.discover(domain);
+        return semanticSubgraph.invoke({ operation: 'discover', domain });
       },
       evidence: (result) => ({ name: 'semantic_discover', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
     });
@@ -226,9 +265,9 @@ export function createAgentToolRegistry(deps: {
       version: 1,
       description: 'Run authorized Atomic semantic analytics after resolving requested metrics to discovered members. Supports database-side aggregation, ranking, grouping, filters, time ranges, comparisons, ratios, and calculations exposed by the semantic model. Optional filters may be omitted. Quantity totals require a single compatible measurement unit; only use verified relationships.',
       schema: builtinToolSchemas.semantic_query,
-      answerStrategy: 'semantic-analytics-table',
       authorize: (_args, context) => scoped(context) && Boolean(context.audit),
-      execute: async ({ query }: { query: any }, context) => {
+      execute: async ({ query, intent }: { query: SemanticCubeQuery; intent?: unknown }, context) => {
+        const intentOperations = (intent as { operations?: unknown[] } | undefined)?.operations;
         const selectedMembers = [
           ...(query.measures ?? []),
           ...(query.dimensions ?? []),
@@ -244,13 +283,18 @@ export function createAgentToolRegistry(deps: {
           ),
         };
         const startedAt = performance.now();
-        await context.audit!('AI_SEMANTIC_QUERY_STARTED', details);
+        await context.audit!('AI_SEMANTIC_QUERY_STARTED', {
+          ...details,
+          ...(Array.isArray(intentOperations) ? { operations: intentOperations } : {}),
+        });
         try {
-          const result = await deps.semanticAnalytics!.query(query);
-          const execution = result.execution as { status: string; error?: Record<string, unknown> } | undefined;
+          const result = await semanticSubgraph.invoke({ operation: 'query', query, intent, catalog: context.semanticCatalog });
+          const execution = result.execution as { status: string; error?: Record<string, unknown>; queryCount?: number } | undefined;
+          const analyticalAssessment = result.analyticalResult?.evidenceAssessment;
           if (execution?.status === 'invalid') {
             await context.audit!('AI_SEMANTIC_QUERY_INVALID', {
               ...details,
+              ...(Array.isArray(intentOperations) ? { operations: intentOperations } : {}),
               queryShape: result.query,
               error: execution.error,
               latencyMs: Math.round(performance.now() - startedAt),
@@ -258,7 +302,17 @@ export function createAgentToolRegistry(deps: {
           } else if (execution?.status === 'completed') {
             await context.audit!('AI_SEMANTIC_QUERY_COMPLETED', {
               ...details,
+              ...(Array.isArray(intentOperations) ? { operations: intentOperations } : {}),
               rowCount: result.data.length,
+              queryExecutionCount: execution.queryCount ?? 1,
+              evidenceCompleteness: analyticalAssessment?.completeness ?? 'incomplete',
+              latencyMs: Math.round(performance.now() - startedAt),
+            });
+          } else if (execution?.status === 'failed') {
+            await context.audit!('AI_SEMANTIC_QUERY_FAILED', {
+              ...details,
+              ...(Array.isArray(intentOperations) ? { operations: intentOperations } : {}),
+              errorCode: execution.error?.code ?? 'SEMANTIC_QUERY_FAILED',
               latencyMs: Math.round(performance.now() - startedAt),
             });
           }
@@ -272,7 +326,16 @@ export function createAgentToolRegistry(deps: {
           throw error;
         }
       },
-      evidence: (result) => ({ name: 'semantic_query', kind: 'tool', classification: 'AGGREGATE', outputSchema: semanticQueryOutputSchema(result), result }),
+      evidence: (result) => ({
+        name: 'semantic_query', kind: 'tool', classification: 'AGGREGATE',
+        outputSchema: semanticQueryOutputSchema(result), result,
+        ...((result as SemanticQueryResult).analyticalResult?.evidenceAssessment ? {
+          execution: {
+            status: (result as SemanticQueryResult).execution.status,
+            evidence: (result as SemanticQueryResult).analyticalResult!.evidenceAssessment,
+          },
+        } : {}),
+      }),
     });
     register({
       id: 'semantic_explain',
@@ -283,11 +346,34 @@ export function createAgentToolRegistry(deps: {
       authorize: (_args, context) => scoped(context) && Boolean(context.audit),
       execute: async ({ member }, context) => {
         await context.audit!('AI_SEMANTIC_EXPLAIN', { requestId: context.requestId, member });
-        return deps.semanticAnalytics!.explain(member);
+        return semanticSubgraph.invoke({ operation: 'explain', member, catalog: context.semanticCatalog });
       },
       evidence: (result) => ({ name: 'semantic_explain', kind: 'tool', classification: 'AGGREGATE', outputSchema: { type: 'object', 'x-sitepilot-security': 'aggregate' }, result }),
     });
   }
+
+  if (deps.atomicSqlAnalytics?.isReady && capabilities.semanticAnalytics) register({
+    id: 'sql_analytics',
+    source: 'semantic',
+    version: 1,
+    description: `Primary Atomic analytics capability. Generates and executes dynamic PostgreSQL queries for authorized aggregations, filters, comparisons, rankings, and cross-domain analysis. Input: task, a self-contained analytical question in natural language, not SQL. Include relevant filters, periods and requested measures. Supported domains and verified business rules: ${ATOMIC_SQL_BUSINESS_CONTEXT}`,
+    schema: builtinToolSchemas.sql_analytics,
+    authorize: (_args, context) => scoped(context) && Boolean(context.audit) && Boolean(context.runSqlAnalytics),
+    execute: async (args: z.infer<typeof builtinToolSchemas.sql_analytics>, context) => {
+      await context.audit!('AI_SQL_ANALYTICS_STARTED', { requestId: context.requestId });
+      const startedAt = performance.now();
+      try {
+        const result = await context.runSqlAnalytics!(args.task);
+        const value = result as { rows?: unknown[] };
+        await context.audit!('AI_SQL_ANALYTICS_COMPLETED', { requestId: context.requestId, rowCount: value.rows?.length ?? 0, durationMs: Math.round(performance.now() - startedAt) });
+        return result;
+      } catch (error) {
+        await context.audit!('AI_SQL_ANALYTICS_FAILED', { requestId: context.requestId, durationMs: Math.round(performance.now() - startedAt), errorCode: 'SQL_ANALYTICS_FAILED' });
+        throw error;
+      }
+    },
+    evidence: sqlAnalyticsEvidence,
+  });
 
   if (capabilities.rag) register({
     id: 'document_search',
@@ -477,7 +563,6 @@ export function createAgentToolRegistry(deps: {
     id: 'list_documents',
     description: 'List authorized active indexed files for workspace inventory, document resolution, or stored-folder location. Results distinguish the ICN AI TypeGraph collection from the actual DTOS or LOCAL storage provider and persisted folder metadata.',
     schema: builtinToolSchemas.list_documents,
-    answerStrategy: 'document-inventory',
     authorize: (_args, context) => scoped(context),
     execute: async (_args, context) => {
       const listed = await deps.typegraph.listDocuments(context.principal.tenantId, context.principal.userId);
@@ -499,7 +584,6 @@ export function createAgentToolRegistry(deps: {
       progressName: 'datasetDiscovery',
       description: 'List authorized CSV/Excel datasets and their actual sheet columns only when the user asks which structured datasets are available. Do not use this to answer questions about prose, PDF contents, or personnel mentioned in documents.',
       schema: builtinToolSchemas.dataset_discovery,
-      answerStrategy: 'dataset-inventory',
       authorize: (_args, context) => scoped(context),
       execute: async ({ documentId }, context) => ({
         datasets: await deps.structuredData!.discoverDatasets(context.principal.tenantId, documentId),
@@ -544,7 +628,6 @@ export function createAgentToolRegistry(deps: {
       progressName: 'structuredRowLookup',
       description: 'Find authorized structured rows using bounded schema column filters.',
       schema: builtinToolSchemas.structured_row_lookup,
-      answerStrategy: 'structured-rows',
       authorize: (_args, context) => scoped(context),
       execute: async (args, context) =>
         deps.structuredData!.lookupRows(
@@ -689,20 +772,28 @@ export function createAgentToolRegistry(deps: {
         missingFields: [`Which document should I use? ${candidates.join('; ')}`],
       };
     }
-    await context.progress?.('tool-finish', { toolName: progressName, status: 'completed' });
+    const evidence = tool.evidence(result, parsed.data, context);
+    const execution = evidence.execution ?? {
+      status: 'completed' as const,
+      evidence: { execution: 'completed' as const, authorization: 'authorized' as const,
+        completeness: 'not_assessed' as const, intentSatisfied: false, answerVerified: 'unverified' as const,
+        reason: 'Coverage requires assessment.' },
+    };
+    await context.progress?.('tool-finish', { toolName: progressName, status: execution.status });
     return {
       status: 'executed' as const,
       result: {
-        ...tool.evidence(result, parsed.data, context),
+        ...evidence,
+        execution,
         ...(tool.version !== undefined ? { version: tool.version } : {}),
         input: parsed.data,
         capturedAt: new Date().toISOString(),
         ...(inputSchema ? { inputSchema } : {}),
         ...(catalogEntry?.output ? { outputSchema: catalogEntry.output } : {}),
         ...(context.invocationId ? { invocationId: context.invocationId } : {}),
+        scope: { tenantId: context.principal.tenantId, userId: context.principal.userId },
       },
       toolId: tool.id,
-      answerStrategy: tool.answerStrategy,
     };
   }
 

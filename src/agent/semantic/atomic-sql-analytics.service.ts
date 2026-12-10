@@ -1,0 +1,134 @@
+import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
+import { config } from '../../config.js';
+import { assertRestrictedSemanticDatabaseRole, validateSemanticDatabaseTarget } from './semantic-analytics.service.js';
+import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
+import { validateAtomicSql, getApprovedSqlRelationships, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
+
+const MAX_RESULT_ROWS = 100;
+const MAX_RESULT_BYTES = 100_000;
+const QUERY_TIMEOUT_MS = 15_000;
+
+@Injectable()
+export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy {
+  private prisma?: PrismaClient;
+  private ready = false;
+  private catalog?: SqlSchema;
+  private relationships: SqlRelationship[] = [];
+
+  async onModuleInit() {
+    if (!config.semanticDatabaseUrl) return;
+    if (process.env.NODE_ENV === 'production') throw new Error('SEMANTIC_ANALYTICS_PRODUCTION_DISABLED');
+    const target = validateSemanticDatabaseTarget(config.semanticDatabaseUrl);
+    await assertRestrictedSemanticDatabaseRole(target.toString(), 'atomic_ai_test');
+    const prisma = new PrismaClient({ datasources: { db: { url: target.toString() } } });
+    try {
+      const versionRows = await prisma.$queryRawUnsafe<Array<{ version: number }>>('SELECT current_setting(\'server_version_num\')::int AS version');
+      if (Math.floor(Number(versionRows[0]?.version) / 10_000) !== 16) throw new Error('SEMANTIC_DATABASE_PARSER_VERSION_MISMATCH');
+      const rows = await prisma.$queryRawUnsafe<Array<{ relation: string; column_name: string; data_type: string }>>(`
+        SELECT table_schema || '.' || table_name AS relation, column_name, data_type
+        FROM information_schema.columns
+        WHERE (table_schema || '.' || table_name) = ANY($1::text[])
+      `, [...ATOMIC_SQL_RELATIONS]);
+      const seen = new Map(rows.map(({ relation, column_name }) => [`${relation}.${column_name}`, true]));
+      for (const [relation, metadata] of Object.entries(ATOMIC_SQL_SCHEMA)) {
+        if (!rows.some((row) => row.relation === relation)) throw new Error('SEMANTIC_DATABASE_SCHEMA_MISSING');
+        for (const [column, expected] of Object.entries(metadata.columns)) {
+          const actual = rows.find((row) => row.relation === relation && row.column_name === column)?.data_type;
+          if (!seen.has(`${relation}.${column}`) || !actual || !compatibleType(expected.type, actual))
+            throw new Error('SEMANTIC_DATABASE_SCHEMA_MISMATCH');
+        }
+      }
+      // Live schema discovery never grants access beyond the approved policy.
+      // Only valid, immediate, non-partial single-column unique indexes prove uniqueness.
+      const uniqueRows = await prisma.$queryRawUnsafe<Array<{ origin: string }>>(`
+        SELECT n.nspname || '.' || c.relname || '.' || a.attname AS origin
+        FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+        WHERE i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+          AND i.indnkeyatts = 1 AND i.indpred IS NULL AND i.indexprs IS NULL
+          AND (n.nspname || '.' || c.relname) = ANY($1::text[])
+      `, [...ATOMIC_SQL_RELATIONS]);
+      const unique = new Set(uniqueRows.map((row) => row.origin));
+      this.relationships = getApprovedSqlRelationships().filter((rule) => {
+        const endpoints = rule.columns.split('=');
+        if (rule.cardinality === 'one-to-one') return endpoints.every((origin) => unique.has(origin));
+        return endpoints.some((origin) => origin.startsWith(`${rule.one}.`) && unique.has(origin));
+      });
+      this.catalog = Object.fromEntries(Object.entries(ATOMIC_SQL_SCHEMA).map(([relation, policy]) => [relation, {
+        columns: Object.fromEntries(Object.entries(policy.columns).map(([name, column]) => [name, {
+          ...column,
+          databaseType: rows.find((row) => row.relation === relation && row.column_name === name)!.data_type,
+        }])),
+      }]));
+      this.prisma = prisma;
+      this.ready = true;
+    } catch (error) {
+      await prisma.$disconnect();
+      throw error;
+    }
+  }
+
+  async onModuleDestroy() { await this.prisma?.$disconnect(); }
+
+  getSchemaCatalog(): SqlSchema {
+    if (!this.ready || !this.catalog) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
+    return structuredClone(this.catalog);
+  }
+
+  getRelationships(): SqlRelationship[] {
+    if (!this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
+    return structuredClone(this.relationships);
+  }
+
+  get isReady() { return this.ready; }
+
+  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal, requiredMeasures: string[] = []) {
+    if (!this.prisma || !this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
+    if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
+    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), requiredMeasures, this.getRelationships());
+    try {
+      const rows = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+        await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
+        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${QUERY_TIMEOUT_MS}ms'`);
+        await tx.$executeRawUnsafe('SET LOCAL lock_timeout = \'3000ms\'');
+        await tx.$executeRawUnsafe('SET LOCAL work_mem = \'16MB\'');
+        await tx.$executeRawUnsafe('SET LOCAL max_parallel_workers_per_gather = 0');
+        return tx.$queryRawUnsafe<Record<string, unknown>[]>(validated.sql, ...validated.parameters);
+      }, { maxWait: 3_000, timeout: QUERY_TIMEOUT_MS + 3_000 });
+      if (rows.length > MAX_RESULT_ROWS) throw new Error('SQL_RESULT_LIMIT_EXCEEDED');
+      if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
+      const normalizedRows = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, value]) => [name,
+        typeof value === 'bigint' ? String(value)
+          : value && typeof value === 'object' && typeof (value as { toFixed?: unknown }).toFixed === 'function'
+            ? (value as { toFixed: () => string }).toFixed()
+          : value instanceof Date ? value.toISOString() : value,
+      ])));
+      if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
+      return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length };
+    } catch (error) {
+      if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
+      const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;
+      throw Object.assign(new Error('SQL_EXECUTION_FAILED'), {
+        code: 'SQL_EXECUTION_FAILED',
+        ...(typeof metadataCode === 'string' && /^[0-9A-Z]{5}$/.test(metadataCode) ? { databaseCode: metadataCode } : {}),
+        recoverable: true,
+      });
+    }
+  }
+}
+
+function compatibleType(expected: string, actual: string) {
+  const type = actual.toLowerCase();
+  if (expected === 'text') return ['text', 'character varying', 'character'].includes(type);
+  if (expected === 'integer') return ['integer', 'smallint', 'bigint'].includes(type);
+  if (expected === 'numeric') return ['numeric', 'real', 'double precision', 'integer', 'smallint', 'bigint'].includes(type);
+  if (expected === 'uuid') return type === 'uuid';
+  if (expected === 'date') return type === 'date';
+  if (expected === 'timestamptz') return type === 'timestamp with time zone';
+  if (expected === 'boolean') return type === 'boolean';
+  return expected === type;
+}

@@ -90,6 +90,9 @@ test('custom tool execution history receives the owning conversation and turn id
     },
   );
   assert.equal(result.status, 'executed');
+  assert.equal((result as any).result.execution.status, 'completed');
+  assert.equal((result as any).result.execution.evidence.completeness, 'not_assessed');
+  assert.equal((result as any).result.execution.evidence.intentSatisfied, false);
   assert.deepEqual(received[4], {
     snapshotVersion: 4,
     conversationId: 'conversation-1',
@@ -139,8 +142,8 @@ test('custom JSON Schema rejects missing required arguments before HTTP executio
 
 test('isolated semantic capability exposes only the generic semantic tools', async () => {
   const semanticAnalytics = {
-    discover: async () => ({ domains: [] }),
-    query: async (query: unknown) => ({ query, data: [], classification: 'AGGREGATE' }),
+    discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.adamGun', type: 'sum', title: 'Adam-gün', meta: { unit: 'person-days' } }], dimensions: [], segments: [] }] }),
+    query: async (query: any) => ({ query, annotation: { measures: { 'DailyReports.adamGun': { type: 'number', title: 'Adam-gün' } } }, data: [{ 'DailyReports.adamGun': '2' }], execution: { status: 'completed' }, classification: 'AGGREGATE' }),
     explain: async () => ({ status: 'unsupported' }),
   };
   const registry = createAgentToolRegistry({
@@ -176,6 +179,41 @@ test('isolated semantic capability exposes only the generic semantic tools', asy
       restore: (value) => value,
     },
   ), /REGISTERED_TOOL_UNAUTHORIZED/);
+});
+
+test('SQL analytics is registered only when the Atomic service is ready and the semantic capability is enabled', async () => {
+  const atomicSqlAnalytics = { isReady: true };
+  const semanticAnalytics = { discover: async () => ({ domains: [] }) } as any;
+  const enabled = createAgentToolRegistry({ typegraph: {} as any, semanticAnalytics, atomicSqlAnalytics: atomicSqlAnalytics as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false } });
+  const catalog = await enabled.catalog(principal);
+  assert.ok(catalog.some(({ id }) => id === 'sql_analytics'));
+  assert.ok(!catalog.some(({ id }) => ['semantic_discover', 'semantic_query', 'semantic_explain'].includes(id)));
+  const disabled = createAgentToolRegistry({ typegraph: {} as any, atomicSqlAnalytics: atomicSqlAnalytics as any,
+    capabilities: { semanticAnalytics: false, rag: false, mcp: false, customTools: false } });
+  assert.ok(!(await disabled.catalog(principal)).some(({ id }) => id === 'sql_analytics'));
+});
+
+test('SQL analytics requires a self-contained task and forwards it to the query runner', async () => {
+  const atomicSqlAnalytics = { isReady: true };
+  let receivedTask: string | undefined;
+  const registry = createAgentToolRegistry({ typegraph: {} as any, atomicSqlAnalytics: atomicSqlAnalytics as any,
+    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false } });
+  const catalog = await registry.catalog(principal);
+  const entry = catalog.find(({ id }) => id === 'sql_analytics')!;
+  assert.deepEqual((entry.input as any).required, ['task']);
+  const result = await registry.execute({ id: 'sql_analytics', args: { task: 'Total daily reports for November.' } }, {
+    principal, signal: AbortSignal.timeout(1000), requestId: 'sql-contract-test', maxContextChars: 1000,
+    catalog, audit: async () => undefined, restore: (value) => value,
+    runSqlAnalytics: async (task) => {
+      receivedTask = task;
+      return { columns: [{ name: 'total', type: 'number', classification: 'AGGREGATE' }],
+        rows: [{ total: '2' }], rowCount: 1, execution: { status: 'completed' } };
+    },
+  });
+  assert.equal(result.status, 'executed');
+  assert.equal(receivedTask, 'Total daily reports for November.');
+  assert.equal((result as any).result.execution.evidence.completeness, 'not_assessed');
 });
 
 test('semantic comparison schema follows Cube timeDimension semantics', () => {
@@ -228,6 +266,17 @@ test('Cube HTTP 400 becomes sanitized recoverable semantic query evidence', asyn
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Cube transport failures become bounded, privacy-safe semantic execution failures', async () => {
+  const service = new SemanticAnalyticsService() as any;
+  service.databaseName = 'atomic_ai_test';
+  service.discover = async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.reportCount' }], dimensions: [], segments: [] }] });
+  service.request = async () => { throw new TypeError('private host and credentials'); };
+  const result = await service.query({ measures: ['DailyReports.reportCount'] });
+  assert.equal(result.execution.status, 'failed');
+  assert.equal(result.execution.error.code, 'SEMANTIC_QUERY_UNAVAILABLE');
+  assert.doesNotMatch(JSON.stringify(result), /private host|credentials/);
 });
 
 test('semantic database target requires a configured PostgreSQL host and database', () => {
