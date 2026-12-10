@@ -1,15 +1,14 @@
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
-import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
 import type { TypegraphService } from '../../typegraph/typegraph.service.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
 import type { BackendTools } from '../tools/backend-tools.js';
 import type { SemanticAnalyticsService } from '../semantic/semantic-analytics.service.js';
+import type { AtomicSqlAnalyticsService } from '../semantic/atomic-sql-analytics.service.js';
+import { runAtomicSqlQuestion } from '../semantic/atomic-sql-agent.js';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
-import { type AgentEvidencePackage, type EvidenceReferenceBinding } from './evidence.js';
 import { createPrivacyGateway } from '../../privacy/privacy-gateway.js';
 import type { PrivacyPolicyConfig } from '../../privacy/privacy-policies.js';
 import {
@@ -20,14 +19,10 @@ import {
   type ToolEvidenceResult,
   type PlannedToolSelection,
 } from '../tools/tool-registry.js';
-import { createSemanticRouter } from './semantic-router.js';
 import { createPlannerNode, type AgentPlan, type PlannerState } from './planner-node.js';
 import { createAnswerProvider } from './answer-provider.js';
-import { assessSemanticQueryEvidence } from './answer-strategies.js';
-import { createEvidencePreparationNodes } from './evidence-preparation-nodes.js';
 import { createLangGraphModel } from './model-factory.js';
-import { CLARIFICATION_SYSTEM_PROMPT } from './agent-prompts.js';
-import { CustomToolError, classifyCustomToolFailure } from '../tools/custom-http-tool.js';
+import { classifyCustomToolFailure } from '../tools/custom-http-tool.js';
 import type {
   GraphTurn,
   GraphProgress,
@@ -63,22 +58,21 @@ export type GraphResult = {
   outcome: 'success' | 'empty' | 'clarification' | 'failure';
   executionStatus: 'completed' | 'failed';
   requestId: string;
+  terminationReason: string;
   llmCalls: number;
   contextRelevant: boolean;
   pendingToolCall: PendingToolCall | null;
   toolEvidence: CachedToolEvidence[];
 };
 export const SITEPILOT_GRAPH_EDGES = [
-  'START->router',
-  'router->planner|tool_executor',
-  'planner->tool_executor',
-  'tool_executor->evidence_collection',
-  'evidence_collection->source_resolution',
-  'source_resolution->evidence_validation',
-  'evidence_validation->answer_provider',
-  'answer_provider->finalization',
-  'finalization->END',
+  'START->agent',
+  'agent->tool_executor|answer_provider',
+  'tool_executor->tool_executor|agent|answer_provider',
+  'answer_provider->END',
 ] as const;
+const MAX_PLANNING_ITERATIONS = 5;
+const MAX_TOOL_EXECUTIONS = 5;
+const MAX_REQUEST_LLM_CALLS = 16;
 type ToolResult = ToolEvidenceResult;
 export type PendingToolCall = {
   toolId: string;
@@ -87,6 +81,26 @@ export type PendingToolCall = {
   intent: string;
   attempts: number;
 };
+
+function canonicalArgs(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalArgs);
+  if (value && typeof value === 'object') return Object.fromEntries(
+    Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonicalArgs(item)]));
+  return value;
+}
+
+function toolCallKey(selection: { id: string; args: unknown }) {
+  return `${selection.id}:${JSON.stringify(canonicalArgs(selection.args))}`;
+}
+
+function cachedToolResults(evidence: CachedToolEvidence[], principal: AuthPrincipal): ToolResult[] {
+  return evidence.filter((item) => item.toolId !== 'semantic_discover').map((item) => ({
+    name: item.toolId, kind: 'tool', capturedAt: item.capturedAt, invocationId: item.invocationId,
+    classification: item.classification, version: item.version, input: item.input, inputSchema: item.inputSchema,
+    result: item.data, outputSchema: item.outputSchema,
+    scope: { tenantId: principal.tenantId, userId: principal.userId },
+  }));
+}
 
 function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
   const latest: CachedToolEvidence[] = [];
@@ -97,11 +111,49 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
       entry.result === undefined
     )
       continue;
-    const input = entry.input;
-    const inputSchema = entry.inputSchema;
-    const outputSchema = entry.outputSchema;
+    let input = entry.input;
+    let inputSchema = entry.inputSchema;
+    let outputSchema = entry.outputSchema;
+    let data = entry.result;
     try {
-      if (JSON.stringify({ input, inputSchema, data: entry.result, outputSchema }).length > 6000) continue;
+      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000 && entry.name === 'semantic_query') {
+        const result = entry.result as any;
+        const firstRow = Array.isArray(result?.data) ? result.data[0] : undefined;
+        data = {
+          ...result,
+          data: firstRow && typeof firstRow === 'object'
+            ? [Object.fromEntries(Object.keys(firstRow).map((key) => [key, null]))]
+            : [],
+          cacheTruncated: true,
+          analyticalResult: {
+            evidenceAssessment: result?.analyticalResult?.evidenceAssessment,
+            periods: result?.analyticalResult?.periods?.map(({ id, start, end, status }: any) => ({ id, start, end, status })),
+          },
+        };
+        if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000) {
+          const query = result?.query ?? {};
+          input = { query: {
+            measures: query.measures ?? [], dimensions: query.dimensions ?? [], segments: query.segments ?? [],
+            timeDimensions: (query.timeDimensions ?? []).map(({ dimension, granularity, hasDateRange, comparisonRangeCount }: any) => ({ dimension, granularity, hasDateRange, comparisonRangeCount })),
+            filters: (query.filters ?? []).map(({ member, operator }: any) => ({ member, operator })), order: query.order ?? [], limit: query.limit,
+          } };
+          inputSchema = undefined;
+          outputSchema = { type: 'object', 'x-sitepilot-security': 'aggregate' };
+          data = {
+            query,
+            execution: result?.execution,
+            data: firstRow && typeof firstRow === 'object'
+              ? [Object.fromEntries(Object.keys(firstRow).map((key) => [key, null]))]
+              : [],
+            cacheTruncated: true,
+            analyticalResult: {
+              evidenceAssessment: result?.analyticalResult?.evidenceAssessment,
+              periods: result?.analyticalResult?.periods?.map(({ id, start, end, status }: any) => ({ id, start, end, status })),
+            },
+          };
+        }
+      }
+      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000) continue;
     } catch {
       continue;
     }
@@ -110,7 +162,7 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
       version: entry.version as number,
       input,
       ...(inputSchema ? { inputSchema } : {}),
-      data: entry.result,
+      data,
       ...(outputSchema ? { outputSchema } : {}),
       capturedAt: entry.capturedAt ?? new Date().toISOString(),
       ...(entry.classification ? { classification: entry.classification } : {}),
@@ -141,10 +193,6 @@ const GraphState = Annotation.Root({
   progress: Annotation<GraphProgress | undefined>,
   route: Annotation<'workspace' | 'conversation'>,
   contextRelevant: Annotation<boolean>,
-  semanticAnalyticsRelevant: Annotation<boolean>,
-  semanticDiscovery: Annotation<unknown>,
-  semanticDiscoveryEvidence: Annotation<ToolResult | undefined>,
-  semanticCatalogHydrated: Annotation<boolean>,
   catalog: Annotation<ToolCatalogEntry[]>,
   plan: Annotation<AgentPlan | undefined>,
   pendingToolCall: Annotation<PendingToolCall | null>,
@@ -153,24 +201,24 @@ const GraphState = Annotation.Root({
   toolResults: Annotation<ToolResult[]>,
   toolsCalled: Annotation<string[]>,
   sourceLimitations: Annotation<string[]>,
-  answerStrategy: Annotation<string | undefined>,
-  evidence: Annotation<AgentEvidencePackage | undefined>,
-  bindings: Annotation<EvidenceReferenceBinding[]>,
-  publicBindings: Annotation<EvidenceReferenceBinding[]>,
   persistenceSources: Annotation<GraphSource[]>,
   answer: Annotation<string>,
-  claims: Annotation<Array<{ text: string; evidenceIds: string[] }>>,
-  missingInformation: Annotation<string[]>,
-  tableHeaders: Annotation<string[]>,
   sources: Annotation<GraphSource[]>,
   evidenceReferences: Annotation<
     Array<{ claimIndex: number; evidenceIds: string[]; citationIds: string[]; sources: GraphSource[] }>
   >,
-  evidenceReadiness: Annotation<'authorized' | 'no-evidence' | 'invalid'>,
   citationValidation: Annotation<GraphResult['citationValidation']>,
   verificationStatus: Annotation<GraphResult['verificationStatus']>,
   outcome: Annotation<GraphResult['outcome']>,
   llmCalls: Annotation<number>,
+  pendingSelections: Annotation<PlannedToolSelection[]>,
+  attemptedToolCalls: Annotation<string[]>,
+  executionAttempts: Annotation<number>,
+  planningAttempts: Annotation<number>,
+  lastToolFailure: Annotation<Record<string, unknown> | undefined>,
+  terminationReason: Annotation<string | undefined>,
+  consumeLlmCall: Annotation<(() => void) | undefined>,
+  startedAt: Annotation<number>,
 });
 
 /** Build a request-scoped graph. Existing TypeGraph and authorized BackendTools remain the only data access paths. */
@@ -183,6 +231,7 @@ export function createLangGraphOrchestrator(deps: {
   onPrivacyMetrics?: (metrics: ReturnType<ReturnType<typeof createPrivacyGateway>['snapshotMetrics']>) => Promise<void> | void;
   backendTools?: BackendTools;
   semanticAnalytics?: SemanticAnalyticsService;
+  atomicSqlAnalytics?: AtomicSqlAnalyticsService;
   capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
   onToolAudit?: (action: string, details: Record<string, unknown>) => Promise<void> | void;
   executionContext?: { conversationId: string; logicalRequestId: string };
@@ -201,695 +250,270 @@ export function createLangGraphOrchestrator(deps: {
 }) {
   const privacy = createPrivacyGateway(deps.privacyPolicyConfig, deps.principal.tenantId);
   const toolRegistry = createAgentToolRegistry(deps);
+  const sqlGenerationCalls = new Map<string, number>();
+  const takeSqlGenerationCalls = (requestId: string) => {
+    const calls = sqlGenerationCalls.get(requestId) ?? 0;
+    sqlGenerationCalls.delete(requestId);
+    return calls;
+  };
   const activeCapabilities = deps.capabilities ?? { semanticAnalytics: true, rag: true, mcp: true, customTools: true };
-  const semanticOnlyMode = activeCapabilities.semanticAnalytics && !activeCapabilities.rag && !activeCapabilities.mcp && !activeCapabilities.customTools;
-  const router = createSemanticRouter({
-    catalog: toolRegistry.catalog,
-    privacy,
-    model: deps.models?.router,
-    onUsage: deps.onUsage,
-  });
   const plan = createPlannerNode({
     privacy,
     model: deps.models?.planner,
+    routerModel: deps.models?.router,
     onUsage: deps.onUsage,
     onDiagnostic: deps.onPlannerDiagnostic,
   });
   const planner = async (state: PlannerState & {
-    route?: 'workspace' | 'conversation';
-    semanticAnalyticsRelevant?: boolean;
-    semanticDiscovery?: unknown;
-    semanticDiscoveryEvidence?: ToolResult;
-    semanticCatalogHydrated?: boolean;
+    plan?: AgentPlan;
+    toolsCalled: string[];
+    planningAttempts: number;
+    executionAttempts: number;
+    attemptedToolCalls: string[];
+    pendingSelections: PlannedToolSelection[];
+    lastToolFailure?: Record<string, any>;
+    contextRelevant: boolean;
+    toolResults: ToolResult[];
   }) => {
-    const discoverAvailable = state.catalog.some(({ id }) => id === 'semantic_discover');
-    const shouldHydrate = state.route === 'workspace' && discoverAvailable &&
-      !state.semanticDiscovery && (semanticOnlyMode || state.semanticAnalyticsRelevant);
-    if (!shouldHydrate) return plan(state);
-    const startedAt = performance.now();
-    const execution = await toolRegistry.execute({ id: 'semantic_discover', args: {} }, {
-      principal: state.principal,
-      route: state.route ?? 'workspace',
-      signal: state.signal,
-      requestId: state.requestId,
-      invocationId: randomUUID(),
-      previousSelection: state.previousSelection,
-      maxContextChars: state.runtime.planner.maxContextChars ?? 16_000,
-      catalog: state.catalog,
-      backendTools: deps.backendTools,
-      progress: state.progress,
-      audit: deps.onToolAudit,
-      restore: (value, schema) => privacy.restoreForTool(value, schema),
-    });
-    if (execution.status !== 'executed') throw new Error('SEMANTIC_DISCOVERY_FAILED');
-    const discoveryEvidence = execution.result;
-    const discovery = discoveryEvidence.result;
-    const domains = (discovery as { domains?: unknown[] } | undefined)?.domains;
-    if (!domains?.length) throw new Error('SEMANTIC_CATALOG_UNAVAILABLE');
-    console.info(JSON.stringify({
-      event: 'agent_semantic_catalog_hydrated', requestId: state.requestId,
-      domainCount: domains?.length ?? 0, semanticDiscoveryAvailable: Boolean(domains?.length),
-      durationMs: Math.round(performance.now() - startedAt),
-    }));
-    const catalog = state.catalog.filter(({ id }) => id !== 'semantic_discover');
-    return {
-      ...await plan({ ...state, catalog, semanticDiscovery: discovery }),
-      catalog,
-      semanticDiscovery: discovery,
-      semanticDiscoveryEvidence: discoveryEvidence,
-      semanticCatalogHydrated: true,
-    };
-  };
-  const clarificationSchema = z.object({ question: z.string().min(1).max(500) });
-  const createClarificationQuestion = async (state: typeof GraphState.State, fields: string[]) => {
-    privacy.setDestination(state.runtime.planner);
-    const fallback = `Please provide valid values for: ${fields.join(', ') || 'the required tool arguments'}.`;
-    try {
-      const model = (deps.models?.planner ?? createLangGraphModel(state.runtime.planner)).withStructuredOutput(
-        clarificationSchema,
-        { strict: false, includeRaw: true },
-      );
-      const startedAt = performance.now();
-      const raw: any = await privacy.invoke(model,
-        [
-          new SystemMessage(CLARIFICATION_SYSTEM_PROMPT),
-          new HumanMessage(
-            JSON.stringify({
-              request: state.message,
-              conversation: state.history.slice(-6).map((turn) => ({
-                role: turn.role,
-                content: turn.content.slice(-2000),
-              })),
-              fields,
-            }),
-          ),
-        ],
-        { signal: state.signal }, 'clarification', state.runtime.planner,
-      );
-      await deps.onUsage?.({
-        requestId: state.requestId,
-        role: 'PLANNER',
-        usage: raw?.raw?.usage_metadata,
-        latencyMs: performance.now() - startedAt,
-        status: 'success',
-      });
-      const parsed = clarificationSchema.safeParse(raw?.parsed ?? raw);
-      return parsed.success ? parsed.data.question : fallback;
-    } catch (error) {
-      await deps.onUsage?.({
-        requestId: state.requestId,
-        role: 'PLANNER',
-        latencyMs: 0,
-        status: 'failed',
-        error,
-      });
-      return fallback;
+    if (state.planningAttempts >= MAX_PLANNING_ITERATIONS || state.signal.aborted ||
+      state.llmCalls >= MAX_REQUEST_LLM_CALLS) {
+      return { plan: state.plan, pendingSelections: [],
+        terminationReason: state.llmCalls >= MAX_REQUEST_LLM_CALLS ? 'llm_call_limit' as const : 'planning_limit' as const };
     }
-  };
-  const toolExecutor = async (state: typeof GraphState.State) => {
-    privacy.setExecutionStage('tool_execution');
-    await state.progress?.('stage', {
-      stage: 'tool_execution',
-      status: 'in_progress',
-      message: 'Executing authorized tools',
-    });
-    let plan = state.plan ?? { operation: 'respond' as const };
-    let selections = plannedToolSelections(plan, state.message);
-    const reusableToolResults: ToolResult[] = state.contextRelevant
-      ? state.toolEvidence.filter((item) => item.toolId !== 'semantic_discover').map((item) => ({
-          name: item.toolId,
-          kind: 'tool' as const,
-          capturedAt: item.capturedAt,
-          invocationId: item.invocationId,
-          classification: item.classification,
-          version: item.version,
-          input: item.input,
-          inputSchema: item.inputSchema,
-          result: item.data,
-          outputSchema: item.outputSchema,
-        }))
-      : [];
-    let llmCalls = state.llmCalls;
-    let recoveryUsed = false;
-    let documentRecoveryUsed = false;
-    if (!selections.length && state.route === 'workspace' && plan.operation !== 'clarify' && !reusableToolResults.length) {
-      const reevaluated = await planner({
-        ...state,
-        llmCalls,
-        recoveryContext: { category: 'NO_VALIDATED_EVIDENCE', retrySafe: false },
-      } as PlannerState);
-      plan = reevaluated.plan;
-      llmCalls = reevaluated.llmCalls;
-      recoveryUsed = true;
-      selections = plannedToolSelections(plan, state.message);
+    const catalog = state.catalog.length ? state.catalog : await toolRegistry.catalog(state.principal);
+    const semanticDiscovery = [...state.toolResults].reverse().find(({ name }) => name === 'semantic_discover')?.result;
+    const planned = await plan({ ...state, catalog, semanticDiscovery, currentToolResults: state.toolResults,
+      planningAttempts: state.planningAttempts });
+    const priorToolResults = planned.plan.contextRelevant && !state.toolResults.length
+      ? cachedToolResults(state.toolEvidence ?? [], state.principal) : state.toolResults;
+    const effectivePlan = planned.plan;
+    const rawSelections = plannedToolSelections(effectivePlan, state.message);
+    let candidates = rawSelections;
+    let priorAttempts = state.attemptedToolCalls;
+    const failedCall = state.lastToolFailure;
+    if (failedCall?.status === 'failed') {
+      if (planned.plan.recoveryAction === 'retry' && failedCall.retrySafe) {
+        candidates = rawSelections.filter(({ id }) => id === failedCall.toolId).slice(0, 1)
+          .map((item) => ({ ...item, args: failedCall.args ?? item.args }));
+        const failedKey = toolCallKey({ id: failedCall.toolId, args: failedCall.args });
+        priorAttempts = priorAttempts.filter((key) => key !== failedKey);
+      } else if (planned.plan.recoveryAction === 'alternative') {
+        candidates = rawSelections.filter(({ id }) => id !== failedCall.toolId);
+      } else candidates = [];
     }
-    if (!selections.length && (plan.operation === 'clarify' || state.route !== 'workspace' ||
-      (plan.evidenceAssessment?.status === 'sufficient' && reusableToolResults.length > 0))) {
-      console.info(JSON.stringify({
-        event: 'agent_tool_execution_termination',
-        requestId: state.requestId,
-        route: state.route,
-        selectedToolIds: [],
-        terminationReason: plan.operation === 'clarify' ? 'planner_requested_clarification' : 'planner_selected_no_tool',
-      }));
-      const pendingToolCall = state.pendingToolCall
-        ? state.pendingToolCall.attempts >= 2
-          ? null
-          : { ...state.pendingToolCall, attempts: state.pendingToolCall.attempts + 1 }
-        : null;
-      return {
-        plan,
-        toolResults: reusableToolResults,
-        toolsCalled: state.semanticCatalogHydrated ? ['semantic_discover'] : [],
-        pendingToolCall,
-        toolEvidence: cacheableToolEvidence([
-          ...reusableToolResults,
-          ...(state.semanticDiscoveryEvidence ? [state.semanticDiscoveryEvidence] : []),
-        ]),
-        llmCalls,
-      };
+    const documentRecovery = state.recoveryContext?.category === 'DOCUMENT_SEARCH_RETURNED_NO_HITS';
+    if (documentRecovery) {
+      const recovery = state.recoveryContext!;
+      candidates = planned.plan.recoveryAction === 'retry' && recovery.retrySafe
+        ? candidates.filter(({ id, args }) => {
+            if (id !== 'document_search') return false;
+            const next = args as Record<string, unknown>;
+            const sameSource = next.source === recovery.source && next.documentId === recovery.documentId;
+            const queryChanged = typeof next.query === 'string' && next.query !== recovery.attemptedQuery;
+            const modeChanged = next.mode === 'document' && recovery.availableStrategies?.includes('bounded_document_retrieval') && recovery.mode !== 'document';
+            const sameMode = (next.mode ?? 'relevant') === (recovery.mode ?? 'relevant');
+            return sameSource && (queryChanged || modeChanged) && (sameMode || modeChanged);
+          })
+        : [];
     }
-    const toolResults: ToolResult[] = [...reusableToolResults];
-    const discoveryResults: ToolResult[] = state.semanticDiscoveryEvidence ? [state.semanticDiscoveryEvidence] : [];
-    let semanticDiscovery = state.semanticDiscovery ?? [...(state.toolEvidence ?? [])].reverse().find((item) => item.toolId === 'semantic_discover')?.data;
-    let fullSemanticCatalogDiscovered = state.semanticCatalogHydrated || (state.toolEvidence ?? []).some((item) => item.toolId === 'semantic_discover' &&
-      !(item.input as { domain?: unknown } | undefined)?.domain);
-    const toolsCalled: string[] = state.semanticCatalogHydrated ? ['semantic_discover'] : [];
-    const sourceLimitations: string[] = [];
-    const isAnswerBearing = (result: ToolResult) => {
-      if (result.name === 'semantic_discover') return false;
-      if (result.kind === 'documents') return Boolean((result.result as { hits?: unknown[] })?.hits?.length);
-      if (result.name === 'semantic_query')
-        return (result.result as { execution?: { status?: string } })?.execution?.status === 'completed';
+    const attempted = new Set(priorAttempts);
+    const pendingSelections = candidates.filter(({ id, args }) => {
+      const key = toolCallKey({ id, args });
+      if (attempted.has(key)) {
+        console.info(JSON.stringify({ event: 'agent_tool_execution_skipped', requestId: state.requestId,
+          route: state.route, selectedToolId: id, reason: 'identical_invocation_already_attempted' }));
+        return false;
+      }
       return true;
-    };
-    let answerStrategy: string | undefined;
-    let executionAttempts = 0;
-    let planningAttempts = 0;
-    const attemptedToolCalls = new Set<string>();
-    const callKey = (selection: { id: string; args: unknown }) => {
-      const args = selection.args && typeof selection.args === 'object' && !Array.isArray(selection.args)
-        ? Object.fromEntries(Object.entries(selection.args as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
-        : selection.args;
-      return `${selection.id}:${JSON.stringify(args)}`;
-    };
-    const replanWithEvidence = async (feedback?: Record<string, unknown>): Promise<PlannedToolSelection[]> => {
-      if (planningAttempts >= 5 || state.signal.aborted) return [];
-      planningAttempts++;
-      const planningCatalog = fullSemanticCatalogDiscovered
-        ? state.catalog.filter(({ id }) => id !== 'semantic_discover')
-        : state.catalog;
-      const reassessment = await planner({
-        ...state,
-        llmCalls,
-        catalog: planningCatalog,
-        semanticDiscovery,
-        toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence([...toolResults, ...discoveryResults])],
-        pendingToolCall: null,
-        recoveryContext: {
-          category: 'EVIDENCE_REASSESSMENT',
-          retrySafe: false,
-          attemptedCalls: [...attemptedToolCalls].slice(-5),
-          availableStrategies: planningCatalog.map(({ id }) => id),
-          remainingExecutionAttempts: Math.max(0, 5 - executionAttempts),
-          ...feedback,
-        },
-      } as PlannerState);
-      plan = reassessment.plan;
-      llmCalls = reassessment.llmCalls;
-      const answerBearingResults = [...toolResults, ...discoveryResults].filter(isAnswerBearing);
-      if (plan.evidenceAssessment?.status === 'sufficient' && answerBearingResults.length) return [];
-      if (plan.operation === 'clarify' || plan.operation === 'respond') return [];
-      const next = plannedToolSelections(plan, state.message).filter((selection) => !attemptedToolCalls.has(callKey(selection)));
-      if (next.length || planningAttempts >= 5) return next;
-      return replanWithEvidence(feedback);
-    };
-    if (!selections.length && state.route === 'workspace' && plan.operation !== 'clarify')
-      selections.push(...await replanWithEvidence());
-    const plannedOperation = plan.operation;
-    const plannedSelectionCount = selections.length;
-    let completionBasis: 'validated_answer_strategy' | 'validated_sequence' | undefined;
-    for (let selectionIndex = 0; selectionIndex < selections.length; selectionIndex++) {
-      const originalSelection = selections[selectionIndex]!;
-      const selection = state.pendingToolCall?.toolId === originalSelection.id
-        ? {
-            ...originalSelection,
-            args: { ...state.pendingToolCall.args, ...(originalSelection.args as Record<string, unknown> ?? {}) },
-          }
-        : originalSelection;
-      const invocationKey = callKey(selection);
-      if (attemptedToolCalls.has(invocationKey)) {
-        console.info(JSON.stringify({
-          event: 'agent_tool_execution_skipped',
-          requestId: state.requestId,
-          route: state.route,
-          selectedToolId: selection.id,
-          reason: 'identical_invocation_already_attempted',
-        }));
-        selections.splice(selectionIndex);
-        selectionIndex--;
-        selections.push(...await replanWithEvidence());
-        continue;
-      }
-      if (executionAttempts >= 5) break;
-      attemptedToolCalls.add(invocationKey);
-      let result: Awaited<ReturnType<typeof toolRegistry.execute>>;
-      executionAttempts++;
-      const toolStartedAt = performance.now();
-      try {
-        result = await toolRegistry.execute(selection, {
-          principal: state.principal,
-          route: state.route,
-          signal: state.signal,
-          requestId: state.requestId,
-          invocationId: randomUUID(),
-          previousSelection: state.previousSelection,
-          maxContextChars: state.runtime.answer.maxContextChars!,
-          catalog: state.catalog,
-          backendTools: state.backendTools,
-          progress: state.progress,
-          audit: deps.onToolAudit,
-          restore: (value, schema) => privacy.restoreForTool(value, schema),
-        });
-      } catch (error) {
-        console.info(JSON.stringify({
-          event: 'agent_tool_execution_result', requestId: state.requestId, toolId: selection.id,
-          status: 'failed', durationMs: Math.round(performance.now() - toolStartedAt),
-          errorCode: error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.message) ? error.message : 'TOOL_EXECUTION_FAILED',
-        }));
-        const failure = classifyCustomToolFailure(error);
-        if (!failure?.recoverable) throw error;
-        sourceLimitations.push('An authorized tool could not retrieve data because the upstream service or network was unavailable.');
-        if (!recoveryUsed && executionAttempts < 5) {
-          recoveryUsed = true;
-          const category = failure.category;
-          // The backend already exhausts its bounded network/timeout/502-504 retry policy.
-          const retrySafe = failure.retrySafe;
-          const recovery = await planner({
-            ...state,
-            llmCalls,
-            toolEvidence: [...(state.toolEvidence ?? []), ...cacheableToolEvidence([...toolResults, ...discoveryResults])],
-            recoveryContext: { category, failedToolId: originalSelection.id, retrySafe },
-          } as PlannerState);
-          llmCalls = recovery.llmCalls;
-          const nextSelections = plannedToolSelections(recovery.plan, state.message);
-          if (recovery.plan.recoveryAction === 'retry' && retrySafe &&
-            recovery.plan.operation === 'registered_tool' && recovery.plan.toolId === originalSelection.id) {
-            const retry = { id: originalSelection.id, args: originalSelection.args };
-            attemptedToolCalls.delete(callKey(retry));
-            selections.push(retry);
-          } else if (recovery.plan.recoveryAction === 'alternative') {
-            const alternative = nextSelections.find((item) => item.id !== originalSelection.id);
-            if (alternative) selections.push(alternative);
-          }
-          plan = recovery.plan.operation === 'clarify' ? { operation: 'respond' } : recovery.plan;
-        }
-        continue;
-      }
-      if (result.status === 'unavailable') throw new CustomToolError('TOOL_UNAVAILABLE');
-      console.info(JSON.stringify({
-        event: 'agent_tool_execution_result', requestId: state.requestId, toolId: selection.id,
-        status: result.status, durationMs: Math.round(performance.now() - toolStartedAt),
-        ...(selection.id === 'semantic_discover' && result.status === 'executed' ? {
-          domainCount: ((result.result.result as { domains?: unknown[] } | undefined)?.domains ?? []).length,
-          catalogMetadataAvailable: Boolean((result.result.result as { domains?: unknown[] } | undefined)?.domains?.length),
-        } : {}),
-        ...(selection.id === 'semantic_query' && result.status === 'executed' ? {
-          rowCount: ((result.result.result as { data?: unknown[] } | undefined)?.data ?? []).length,
-          execution: (result.result.result as { execution?: unknown } | undefined)?.execution,
-          ...((result.result.result as { execution?: { status?: string; error?: unknown }; query?: unknown } | undefined)?.execution?.status === 'invalid' ? {
-            queryShape: (result.result.result as { query?: unknown }).query,
-            error: (result.result.result as { execution?: { error?: unknown } }).execution?.error,
-          } : {}),
-        } : {}),
-      }));
-      if (result.status !== 'executed') {
-        const missingFields = 'missingFields' in result && Array.isArray(result.missingFields)
-          ? result.missingFields
-          : [];
-        if (result.status === 'invalid' && 'validationIssues' in result && planningAttempts < 5 && executionAttempts < 5) {
-          const inputSchema = state.catalog.find(({ id }) => id === selection.id)?.input;
-          const corrected = await replanWithEvidence({
-            category: 'TOOL_ARGUMENT_VALIDATION',
-            failedToolId: selection.id,
-            validationIssues: result.validationIssues,
-            rejectedArguments: privacy.protectEvidence(selection.args, inputSchema, {
-              source: 'registered-tool', classification: selection.id.startsWith('semantic_') ? 'AGGREGATE' : 'INTERNAL',
-            }),
-          });
-          if (corrected.length) {
-            selections.splice(selectionIndex + 1);
-            selections.push(...corrected);
-            continue;
-          }
-          const question = plan.operation === 'clarify'
-            ? plan.reply ?? 'Please clarify the required tool arguments.'
-            : await createClarificationQuestion(state, missingFields);
-          const attempts = state.pendingToolCall?.attempts ?? 0;
-          return {
-            plan: { operation: 'clarify', reply: question },
-            pendingToolCall: attempts >= 1 ? null : {
-              toolId: selection.id,
-              args: (selection.args && typeof selection.args === 'object' ? selection.args : {}) as Record<string, unknown>,
-              missingFields,
-              intent: state.pendingToolCall?.intent ?? state.message,
-              attempts: attempts + 1,
-            },
-            toolResults,
-            toolsCalled,
-            sourceLimitations,
-            answerStrategy,
-            llmCalls,
-            toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
-          };
-        }
-        const question = result.status === 'invalid'
-          ? await createClarificationQuestion(state, missingFields)
-          : 'I could not safely select an available capability. Please clarify your request.';
-        const pendingToolCall: PendingToolCall | null = result.status === 'invalid'
-          ? (state.pendingToolCall?.attempts ?? 0) >= 1
-            ? null
-            : {
-              toolId: selection.id,
-              args: (selection.args && typeof selection.args === 'object' ? selection.args : {}) as Record<string, unknown>,
-              missingFields,
-              intent: state.pendingToolCall?.intent ?? state.message,
-              attempts: (state.pendingToolCall?.attempts ?? 0) + 1,
-            }
-          : null;
-        return {
-          plan: {
-            operation: 'clarify',
-            reply: question,
-          },
-          pendingToolCall,
-          toolResults,
-          toolsCalled,
-          sourceLimitations,
-          answerStrategy,
-          llmCalls: state.llmCalls + (result.status === 'invalid' ? 1 : 0),
-          toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
-        };
-      }
-      if (selection.id === 'semantic_discover') {
-        discoveryResults.push(result.result);
-        semanticDiscovery = result.result.result;
-        fullSemanticCatalogDiscovered = !(selection.args as { domain?: unknown } | undefined)?.domain;
-      }
-      else toolResults.push(result.result);
-      toolsCalled.push(result.result.name);
-      const documentSearchData = result.result.kind === 'documents'
-        ? result.result.result as { hits?: unknown[]; diagnostics?: { candidateDocumentCount?: number }; documentLocations?: Array<{ documentId: string }> }
-        : undefined;
-      const noDocumentHitLimitation = 'The specifically requested file returned no relevant authorized evidence; do not substitute another source.';
-      if (documentSearchData?.hits?.length) {
-        for (let index = sourceLimitations.length - 1; index >= 0; index--)
-          if (sourceLimitations[index] === noDocumentHitLimitation) sourceLimitations.splice(index, 1);
-      }
-      sourceLimitations.push(...(result.result.sourceLimitations ?? []));
-      const answerBearingToolResults = toolResults.filter((item) => item.name !== 'semantic_discover' &&
-        (item.name !== 'semantic_query' || (item.result as any)?.execution?.status === 'completed'));
-      answerStrategy = result.answerStrategy && answerBearingToolResults.length === 1
-        ? result.answerStrategy
-        : undefined;
-      const semanticEvidence = result.result.name === 'semantic_query'
-        ? assessSemanticQueryEvidence(result.result.result, result.result.outputSchema)
-        : undefined;
-      const completeSingleSemanticQuery = selectionIndex + 1 === selections.length &&
-        plannedOperation === 'registered_tool' && plannedSelectionCount === 1 &&
-        result.result.name === 'semantic_query' && Boolean(result.answerStrategy) &&
-        semanticEvidence?.sufficient === true;
-      if (completeSingleSemanticQuery) {
-        plan = {
-          ...plan,
-          evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] },
-        };
-        completionBasis = 'validated_answer_strategy';
-        console.info(JSON.stringify({
-          event: 'agent_semantic_evidence_completeness',
-          requestId: state.requestId,
-          status: 'sufficient',
-          reason: semanticEvidence.reason,
-          plannerReassessmentSkipped: true,
-        }));
-      } else if (result.result.name === 'semantic_query') {
-        console.info(JSON.stringify({
-          event: 'agent_semantic_evidence_completeness',
-          requestId: state.requestId,
-          status: 'incomplete',
-          reason: semanticEvidence?.reason ?? 'deterministic_answer_strategy_unavailable',
-          plannerReassessmentSkipped: false,
-        }));
-      }
-      const remainingAuthorizedStrategy = selections
-        .slice(selectionIndex + 1)
-        .some((item) => state.catalog.some((tool) => tool.id === item.id) && !attemptedToolCalls.has(callKey(item)));
-      const hasAuthorizedDocumentCandidates = (documentSearchData?.diagnostics?.candidateDocumentCount ?? 0) > 0;
-      const documentRecoveryEligible = selection.id === 'document_search' &&
-        !documentSearchData?.hits?.length &&
-        !documentRecoveryUsed &&
-        executionAttempts < 5 &&
-        !state.signal.aborted &&
-        hasAuthorizedDocumentCandidates &&
-        !remainingAuthorizedStrategy;
-      if (selection.id === 'document_search' && !documentSearchData?.hits?.length && !documentRecoveryEligible) {
-        console.info(JSON.stringify({
-          event: 'document_retrieval_recovery_skipped',
-          requestId: state.requestId,
-          route: state.route,
-          reason: !hasAuthorizedDocumentCandidates
-            ? 'no_active_authorized_candidates'
-            : remainingAuthorizedStrategy
-              ? 'another_authorized_strategy_remains'
-              : state.signal.aborted
-                ? 'request_cancelled_or_deadline_reached'
-                : executionAttempts >= 5
-                  ? 'execution_budget_exhausted'
-                  : 'recovery_already_attempted',
-          executionAttempts,
-          remainingAuthorizedStrategy,
-        }));
-      }
-      if (
-        selection.id === 'document_search' &&
-        !documentSearchData?.hits?.length &&
-        documentRecoveryEligible
-      ) {
-        documentRecoveryUsed = true;
-        const args = selection.args as Record<string, unknown>;
-        const hasResolvedDocument = (documentSearchData?.documentLocations?.length ?? 0) === 1;
-        const availableStrategies = [
-          'rephrase_hybrid_query',
-          ...(hasResolvedDocument && args.mode !== 'document' ? ['bounded_document_retrieval'] : []),
-        ];
-        const recovery = await planner({
-          ...state,
-          llmCalls,
-          recoveryContext: {
-            category: 'DOCUMENT_SEARCH_RETURNED_NO_HITS',
-            failedToolId: 'document_search',
-            retrySafe: true,
-            attemptedQuery: typeof args.query === 'string' ? args.query : state.message,
-            ...(typeof args.source === 'string' ? { source: args.source } : {}),
-            ...(typeof args.documentId === 'string' ? { documentId: args.documentId } : {}),
-            ...(args.mode === 'document' || args.mode === 'relevant' ? { mode: args.mode } : {}),
-            ...(Number.isInteger(args.offset) ? { offset: Number(args.offset) } : {}),
-            attemptedCalls: [...attemptedToolCalls].slice(-5),
-            availableStrategies,
-            remainingExecutionAttempts: Math.max(0, 5 - executionAttempts),
-          },
-        } as PlannerState);
-        llmCalls = recovery.llmCalls;
-        const next = plannedToolSelections(recovery.plan, state.message).find((item) => {
-          const nextArgs = item.args as Record<string, unknown>;
-          return item.id === 'document_search' &&
-            nextArgs.source === args.source &&
-            nextArgs.documentId === args.documentId &&
-            !attemptedToolCalls.has(callKey(item)) &&
-            availableStrategies.length > 0 &&
-            (nextArgs.query !== args.query || (nextArgs.mode === 'document' && args.mode !== 'document' && hasResolvedDocument)) &&
-            ((nextArgs.mode ?? 'relevant') === (args.mode ?? 'relevant') || (nextArgs.mode === 'document' && hasResolvedDocument));
-        });
-        const accepted = recovery.plan.recoveryAction === 'retry' && Boolean(next);
-        console.info(JSON.stringify({
-          event: 'document_retrieval_recovery',
-          requestId: state.requestId,
-          route: state.route,
-          category: 'DOCUMENT_SEARCH_RETURNED_NO_HITS',
-          action: recovery.plan.recoveryAction ?? 'stop',
-          selectedToolId: next?.id ?? null,
-          accepted,
-        }));
-        if (accepted && next) {
-          selections.push(next);
-          answerStrategy = undefined;
-        }
-        plan = recovery.plan;
-      }
-      if (selectionIndex + 1 >= selections.length) {
-        const completedAnswerStrategy = completionBasis === 'validated_answer_strategy' || (plan.evidenceAssessment?.status === 'sufficient' &&
-          plannedOperation === 'registered_tool' &&
-          plannedSelectionCount === 1 && Boolean(result.answerStrategy) &&
-          (result.result.result as any)?.execution?.status === 'completed');
-        const completedPlannedSequence = plannedOperation === 'sequence' &&
-          selections.length === plannedSelectionCount && selectionIndex + 1 === plannedSelectionCount &&
-          !toolResults.some((item) => item.name === 'semantic_query' && (item.result as any)?.execution?.status !== 'completed');
-        if (completedAnswerStrategy) completionBasis = 'validated_answer_strategy';
-        else if (completedPlannedSequence) completionBasis = 'validated_sequence';
-        if (!completedAnswerStrategy && !completedPlannedSequence) {
-          const nextSelections = await replanWithEvidence();
-          selections.push(...nextSelections);
-          if (!nextSelections.length && plan.evidenceAssessment?.status === 'sufficient' && answerStrategy &&
-            toolResults.some((item) => item.name === 'semantic_query' && (item.result as any)?.execution?.status === 'completed'))
-            completionBasis = 'validated_answer_strategy';
-        }
-      }
-    }
-    console.info(JSON.stringify({
-      event: 'agent_tool_execution_complete',
-      requestId: state.requestId,
-      route: state.route,
-      selectedToolIds: selections.map((item) => item.id),
-      executedToolIds: toolsCalled,
-      completionBasis: completionBasis ?? null,
-      terminationReason: plan.operation === 'clarify'
-        ? 'essential_clarification'
-        : completionBasis && plan.evidenceAssessment?.status === 'sufficient'
-          ? 'validated_operation_completed'
-        : plan.evidenceAssessment?.status === 'sufficient' && toolResults.some(isAnswerBearing)
-          ? 'evidence_sufficient'
-          : executionAttempts >= 5
-            ? 'execution_limit'
-            : planningAttempts >= 5
-              ? 'planning_limit'
-              : discoveryResults.length && !toolResults.length
-                ? 'discovery_only'
-                : 'evidence_incomplete',
-      documentHitCount: toolResults
-        .filter((result) => result.kind === 'documents')
-        .reduce((count, result) => count + (Array.isArray((result.result as any)?.hits) ? (result.result as any).hits.length : 0), 0),
-      executionStatus: toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'invalid') &&
-        toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'completed')
-        ? 'recovered' : toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'invalid')
-          ? 'invalid' : toolResults.some((result) => result.name === 'semantic_query' && (result.result as any)?.execution?.status === 'completed')
-            ? 'completed' : toolResults.some((result) => result.name === 'semantic_query') ? 'failed' : 'not_applicable',
-      evidenceCompleteness: plan.evidenceAssessment?.status ?? 'not_assessed',
-      answerVerification: 'unverified',
-    }));
+    });
+    const duplicateOnly = rawSelections.length > 0 && !pendingSelections.length &&
+      rawSelections.every((selection) => attempted.has(toolCallKey(selection)));
+    const planNeedsTool = ['registered_tool', 'retrieve', 'sequence'].includes(planned.plan.operation);
+    const repeatedInvalidCall = state.lastToolFailure?.status === 'invalid' && !pendingSelections.length;
+    const rejectedDocumentRecovery = documentRecovery && rawSelections.length > 0 && !pendingSelections.length;
+    const missingFields = state.pendingToolCall?.missingFields ?? [];
+    const finalPlan = repeatedInvalidCall ? {
+      ...effectivePlan, operation: 'clarify' as const,
+      reply: effectivePlan.reply ?? `Please provide valid values for: ${missingFields.join(', ') || 'the required tool arguments'}.`,
+    } : rejectedDocumentRecovery ? { ...effectivePlan, operation: 'respond' as const } : effectivePlan;
+    const terminationReason = pendingSelections.length ? undefined :
+      repeatedInvalidCall ? 'planner_requested_clarification' :
+      rejectedDocumentRecovery ? 'recovery_not_authorized' :
+      planNeedsTool && rawSelections.length ? 'duplicate_invocation' :
+      finalPlan.operation === 'clarify' ? 'planner_requested_clarification' :
+      state.lastToolFailure ? 'recovery_no_progress' : 'agent_selected_no_tool';
     return {
-      toolResults,
-      toolsCalled,
-      answerStrategy,
-      sourceLimitations,
-      pendingToolCall: null,
-      toolEvidence: cacheableToolEvidence([...toolResults, ...discoveryResults]),
-      plan,
-      llmCalls,
+      ...planned, plan: finalPlan, route: finalPlan.semanticAnalyticsRelevant ? 'workspace' : finalPlan.route,
+      contextRelevant: finalPlan.contextRelevant,
+      catalog,
+      toolResults: priorToolResults,
+      planningAttempts: state.planningAttempts + 1, pendingSelections,
+      terminationReason,
+      attemptedToolCalls: priorAttempts,
+      ...(pendingSelections.length ? { lastToolFailure: undefined } : {}),
     };
   };
 
-  const { evidenceCollection: collectEvidence, sourceResolution, evidenceValidation } = createEvidencePreparationNodes({ resolveDocumentClassifications: deps.resolveDocumentClassifications });
-  const evidenceCollection = async (state: typeof GraphState.State) => {
-    privacy.setExecutionStage('evidence_collection');
-    const result = await collectEvidence(state);
-    const items = result.evidence.items;
-    privacy.recordEvidenceCounts({
-      total: items.length,
-      documents: items.filter((item) => item.type === 'document').length,
-      registeredTools: items.filter((item) => item.type === 'registered-tool').length,
-      structured: items.filter((item) => item.type === 'structured').length,
-    });
-    return result;
-  };
-  const answerProvider = createAnswerProvider({ privacy, model: deps.models?.answer, onUsage: deps.onUsage });
-  const finalization = async (state: typeof GraphState.State) => {
-    privacy.setExecutionStage('finalization');
-    await state.progress?.('stage', {
-      stage: 'finalization',
-      status: 'in_progress',
-      message: 'Assembling final response',
-    });
-    const claims = state.claims.map((claim, claimIndex) => ({
-      claimIndex,
-      text: privacy.restoreForAnswer(claim.text),
-      evidenceIds: claim.evidenceIds,
-    }));
-    const body = state.tableHeaders.length
-      ? [
-          `| ${state.tableHeaders.join(' | ')} |`,
-          `| ${state.tableHeaders.map(() => '---').join(' | ')} |`,
-          ...claims.map((claim) => claim.text),
-        ].join('\n')
-      : claims.map((claim) => claim.text).join('\n\n');
-    const answer = [
-      body,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-    await state.progress?.('stage', {
-      stage: 'finalization',
-      status: 'completed',
-      message: 'Final response assembled',
-    });
-    const evidenceReferences = claims.map(({ claimIndex, evidenceIds }) => {
-      const sources = evidenceIds.flatMap(
-        (id) => state.publicBindings.find((binding) => binding.evidenceId === id)?.sources ?? [],
-      );
-      return {
-        claimIndex,
-        evidenceIds,
-        citationIds: [...new Set(sources.map((source) => source.citationId))],
-        sources,
-      };
-    });
-    const sources = [
-      ...new Map(
-        evidenceReferences
-          .flatMap((reference) => reference.sources)
-          .map((source) => [
-            `${source.documentId}:${source.documentVersionId ?? ''}:${source.chunkId ?? source.chunkIndex}:${source.sourceRef}`,
-            source,
-          ]),
-      ).values(),
-    ];
-    return {
-      answer,
-      evidenceReferences,
-      sources,
-      persistenceSources: state.persistenceSources,
-      verificationStatus:
-        state.route === 'workspace'
-          ? state.evidenceReadiness === 'authorized'
-            ? ('unverified' as const)
-            : ('not_required' as const)
-          : ('not_required' as const),
-      outcome: state.outcome,
-      contextRelevant: state.contextRelevant,
-        pendingToolCall: state.pendingToolCall,
+  const toolExecutor = async (state: typeof GraphState.State) => {
+    privacy.setExecutionStage('tool_execution');
+    const selection = state.pendingSelections[0];
+    if (!selection) {
+      const cached = state.contextRelevant ? cachedToolResults(state.toolEvidence, state.principal) : [];
+      return { toolResults: cached, pendingSelections: [],
+        terminationReason: state.terminationReason ?? (state.route === 'conversation' ? 'conversation_complete' : 'planner_selected_no_tool') };
+    }
+    if (state.executionAttempts >= MAX_TOOL_EXECUTIONS) return { pendingSelections: [], terminationReason: 'execution_limit' };
+    const pendingToolCall = state.pendingToolCall?.toolId === selection.id ? {
+      ...selection, args: { ...state.pendingToolCall.args, ...(selection.args as Record<string, unknown> ?? {}) },
+    } : selection;
+    const key = toolCallKey(pendingToolCall);
+    if (state.attemptedToolCalls.includes(key)) return {
+      pendingSelections: [], terminationReason: 'duplicate_invocation',
+      recoveryContext: { category: 'DUPLICATE_TOOL_INVOCATION', retrySafe: false, attemptedCalls: state.attemptedToolCalls.slice(-5) },
     };
+    const startedAt = performance.now();
+    let result: Awaited<ReturnType<typeof toolRegistry.execute>>;
+    try {
+      result = await toolRegistry.execute(pendingToolCall, {
+        principal: state.principal, route: state.route, signal: state.signal, requestId: state.requestId,
+        invocationId: randomUUID(), previousSelection: state.previousSelection,
+        maxContextChars: state.runtime.answer.maxContextChars ?? 16_000, catalog: state.catalog,
+        semanticCatalog: [...state.toolResults].reverse().find(({ name }) => name === 'semantic_discover')?.result as any,
+        backendTools: state.backendTools, progress: state.progress,
+        audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema),
+        runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
+          service: deps.atomicSqlAnalytics!, question: task, history: state.history,
+          runtime: state.runtime.planner, requestId: state.requestId, signal: state.signal, privacy,
+          model: deps.models?.planner,
+          consumeLlmCall: () => {
+            state.consumeLlmCall?.();
+            sqlGenerationCalls.set(state.requestId, (sqlGenerationCalls.get(state.requestId) ?? 0) + 1);
+          },
+          onUsage: deps.onUsage,
+        }) : undefined,
+      });
+    } catch (error) {
+      const failure = classifyCustomToolFailure(error);
+      const code = error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.message) ? error.message : 'TOOL_EXECUTION_FAILED';
+      console.info(JSON.stringify({ event: 'agent_tool_execution_result', requestId: state.requestId,
+        toolId: selection.id, status: 'failed', recoverable: Boolean(failure?.recoverable),
+        durationMs: Math.round(performance.now() - startedAt), errorCode: code }));
+      const exhaustedSql = selection.id === "sql_analytics" && code === "SQL_ANALYTICS_FAILED";
+      if (!failure?.recoverable && !exhaustedSql) throw error;
+      return {
+        llmCalls: state.llmCalls + takeSqlGenerationCalls(state.requestId),
+        attemptedToolCalls: [...state.attemptedToolCalls, key], executionAttempts: state.executionAttempts + 1,
+        pendingSelections: [], lastToolFailure: { status: 'failed', toolId: selection.id, code, args: selection.args, recoverable: Boolean(failure?.recoverable), retrySafe: Boolean(failure?.retrySafe) },
+        recoveryContext: failure?.recoverable ? { category: failure.category, failedToolId: selection.id, retrySafe: Boolean(failure.retrySafe), attemptedCalls: [...state.attemptedToolCalls, key].slice(-5) } : undefined,
+        sourceLimitations: [...state.sourceLimitations, exhaustedSql ? 'The authorized SQL tool could not produce a validated query within its retry budget.' : 'An authorized tool could not retrieve data because the upstream service or network was unavailable.'],
+        terminationReason: failure?.recoverable ? undefined : 'tool_execution_failed',
+      };
+    }
+    const attemptedToolCalls = [...state.attemptedToolCalls, key];
+    const executionAttempts = state.executionAttempts + 1;
+    console.info(JSON.stringify({ event: 'agent_tool_execution_result', requestId: state.requestId,
+      toolId: selection.id, status: result.status, durationMs: Math.round(performance.now() - startedAt),
+      ...(result.status === 'invalid' ? { validationIssues: result.validationIssues?.map(({ path, code }) => ({ path, code })) ?? [] } : {}) }));
+    if (result.status === 'unavailable') return {
+      attemptedToolCalls, executionAttempts, pendingSelections: [],
+      lastToolFailure: { status: 'failed', toolId: selection.id, code: 'TOOL_UNAVAILABLE', recoverable: false },
+      terminationReason: 'tool_unavailable',
+    };
+    if (result.status === 'invalid') return {
+      llmCalls: state.llmCalls + takeSqlGenerationCalls(state.requestId),
+      attemptedToolCalls, executionAttempts, pendingSelections: [],
+      lastToolFailure: { status: 'invalid', toolId: selection.id, validationIssues: result.validationIssues ?? [], recoverable: true },
+      recoveryContext: { category: 'TOOL_ARGUMENT_VALIDATION', failedToolId: selection.id, retrySafe: false,
+        validationIssues: result.validationIssues ?? [], attemptedCalls: attemptedToolCalls.slice(-5),
+        remainingExecutionAttempts: Math.max(0, MAX_TOOL_EXECUTIONS - executionAttempts) },
+      ...(result.missingFields.length ? { pendingToolCall: { toolId: selection.id,
+        args: (selection.args && typeof selection.args === 'object' ? selection.args : {}) as Record<string, unknown>,
+        missingFields: result.missingFields, intent: state.pendingToolCall?.intent ?? state.message,
+        attempts: (state.pendingToolCall?.attempts ?? 0) + 1 } } : {}),
+    };
+    const toolResults = [...state.toolResults, result.result];
+    const toolEvidence = cacheableToolEvidence(toolResults);
+    const nextSelections = state.pendingSelections.slice(1);
+    const doc = result.result.kind === 'documents' ? result.result.result as any : undefined;
+    const noDocHits = result.result.name === 'documentSearch' && !doc?.hits?.length;
+    let recoveryContext = state.recoveryContext;
+    if (noDocHits && nextSelections.length === 0) {
+      const args = selection.args as Record<string, unknown>;
+      const hasAuthorizedCandidates = Number(doc?.diagnostics?.candidateDocumentCount ?? 0) > 0;
+      recoveryContext = { category: 'DOCUMENT_SEARCH_RETURNED_NO_HITS', failedToolId: selection.id, retrySafe: true,
+        attemptedQuery: typeof args.query === 'string' ? args.query : state.message,
+        ...(typeof args.source === 'string' ? { source: args.source } : {}),
+        ...(typeof args.documentId === 'string' ? { documentId: args.documentId } : {}),
+        ...(args.mode === 'relevant' || args.mode === 'document' ? { mode: args.mode } : {}),
+        ...(Number.isInteger(args.offset) ? { offset: Number(args.offset) } : {}),
+        attemptedCalls: attemptedToolCalls.slice(-5), availableStrategies: hasAuthorizedCandidates
+          ? ['rephrase_hybrid_query', ...(doc.documentLocations?.length === 1 ? ['bounded_document_retrieval'] : [])]
+          : [],
+        remainingExecutionAttempts: Math.max(0, MAX_TOOL_EXECUTIONS - executionAttempts) };
+    }
+    const finalTerminationReason = executionAttempts >= MAX_TOOL_EXECUTIONS && nextSelections.length ? 'execution_limit' : undefined;
+    return {
+      llmCalls: state.llmCalls + takeSqlGenerationCalls(state.requestId),
+      toolResults, toolsCalled: [...state.toolsCalled, result.result.name], toolEvidence,
+      pendingSelections: nextSelections, attemptedToolCalls, executionAttempts,
+      sourceLimitations: [...state.sourceLimitations, ...(result.result.sourceLimitations ?? [])],
+      pendingToolCall: null,
+      recoveryContext,
+      terminationReason: finalTerminationReason,
+      lastToolFailure: undefined,
+    };
+  };
+
+  const afterAgent = (state: typeof GraphState.State) => {
+    const destination = state.pendingSelections.length && state.executionAttempts < MAX_TOOL_EXECUTIONS
+      ? 'tool_executor' : 'answer_provider';
+    console.info(JSON.stringify({ event: 'agent_graph_transition', from: 'agent', to: destination,
+      requestId: state.requestId, planningIteration: state.planningAttempts, executionAttempts: state.executionAttempts, llmCalls: state.llmCalls }));
+    return destination;
+  };
+  const afterToolExecution = (state: typeof GraphState.State) => {
+    const latest = state.toolResults.at(-1);
+    const needsAgent = state.lastToolFailure !== undefined || latest?.name === 'semantic_discover' ||
+      latest?.execution?.evidence.completeness === 'incomplete' || latest?.sourceLimitations?.length ||
+      state.recoveryContext?.category === 'DOCUMENT_SEARCH_RETURNED_NO_HITS';
+    const destination = state.terminationReason || state.executionAttempts >= MAX_TOOL_EXECUTIONS
+      ? 'answer_provider'
+      : state.pendingSelections.length ? 'tool_executor'
+        : needsAgent && state.planningAttempts < MAX_PLANNING_ITERATIONS && state.llmCalls < MAX_REQUEST_LLM_CALLS
+          ? 'agent' : 'answer_provider';
+    console.info(JSON.stringify({ event: 'agent_graph_transition', from: 'tool_executor', to: destination,
+      requestId: state.requestId, planningIteration: state.planningAttempts, executionAttempts: state.executionAttempts, llmCalls: state.llmCalls }));
+    return destination;
+  };
+  const answerProvider = createAnswerProvider({ privacy, model: deps.models?.answer, onUsage: deps.onUsage,
+    resolveDocumentClassifications: deps.resolveDocumentClassifications });
+  const answer = async (state: typeof GraphState.State) => {
+    const result = await answerProvider(state);
+    console.info(JSON.stringify({ event: 'agent_graph_complete', requestId: state.requestId, route: state.route,
+      terminationReason: state.terminationReason ?? 'completed', planningIterations: state.planningAttempts,
+      toolExecutions: state.executionAttempts, llmCalls: 'llmCalls' in result ? result.llmCalls : state.llmCalls, outcome: result.outcome,
+      privacy: (() => { const metrics = privacy.snapshotMetrics(); return { maskedValues: metrics.maskedValueCount,
+        redactedValues: metrics.redactedValueCount, restoredValues: metrics.restoredValueCount,
+        unresolvedReferences: metrics.unresolvedReferenceCount, unresolvedRequestReferences: metrics.unresolvedRequestReferenceCount,
+        restorationMs: Math.round(metrics.restorationMs) }; })(), durationMs: Math.round(performance.now() - state.startedAt) }));
+    return result;
   };
 
   const graph = new StateGraph(GraphState)
-    .addNode('router', router)
-    .addNode('planner', planner)
+    .addNode('agent', planner)
     .addNode('tool_executor', toolExecutor)
-    .addNode('evidence_collection', evidenceCollection)
-    .addNode('source_resolution', sourceResolution)
-    .addNode('evidence_validation', evidenceValidation)
-    .addNode('answer_provider', (state) => answerProvider({ ...state, bindings: state.publicBindings }))
-    .addNode('finalization', finalization)
-    .addEdge(START, 'router')
-    .addConditionalEdges('router', (state) => (state.route === 'workspace' ? 'planner' : 'tool_executor'), {
-      planner: 'planner',
+    .addNode('answer_provider', answer)
+    .addEdge(START, 'agent')
+    .addConditionalEdges('agent', afterAgent, {
       tool_executor: 'tool_executor',
+      answer_provider: 'answer_provider',
     })
-    .addEdge('planner', 'tool_executor')
-    .addEdge('tool_executor', 'evidence_collection')
-    .addEdge('evidence_collection', 'source_resolution')
-    .addEdge('source_resolution', 'evidence_validation')
-    .addEdge('evidence_validation', 'answer_provider')
-    .addEdge('answer_provider', 'finalization')
-    .addEdge('finalization', END)
+    .addConditionalEdges('tool_executor', afterToolExecution, {
+      tool_executor: 'tool_executor',
+      agent: 'agent',
+      answer_provider: 'answer_provider',
+    })
+    .addEdge('answer_provider', END)
     .compile();
 
   return {
@@ -909,6 +533,7 @@ export function createLangGraphOrchestrator(deps: {
       toolEvidence?: CachedToolEvidence[];
     }): Promise<GraphResult> {
       const requestId = randomUUID();
+      const llmBudget = { used: 0 };
       privacy.setRequestId(requestId);
       try {
         const state = await graph.invoke({
@@ -925,10 +550,6 @@ export function createLangGraphOrchestrator(deps: {
           progress: deps.progress,
           route: 'conversation',
           contextRelevant: false,
-          semanticAnalyticsRelevant: false,
-          semanticDiscovery: undefined,
-          semanticDiscoveryEvidence: undefined,
-          semanticCatalogHydrated: false,
           catalog: [],
           plan: undefined,
           pendingToolCall: input.pendingToolCall ?? null,
@@ -937,25 +558,28 @@ export function createLangGraphOrchestrator(deps: {
           toolResults: [],
           toolsCalled: [],
           sourceLimitations: [],
-          answerStrategy: undefined,
-          evidence: undefined,
-          bindings: [],
-          publicBindings: [],
           persistenceSources: [],
           answer: '',
-          claims: [],
-          missingInformation: [],
-          tableHeaders: [],
           sources: [],
           evidenceReferences: [],
-          evidenceReadiness: 'authorized',
           citationValidation: 'valid',
           verificationStatus: 'not_required',
           outcome: 'success',
           llmCalls: 0,
+          pendingSelections: [],
+          attemptedToolCalls: [],
+          executionAttempts: 0,
+          planningAttempts: 0,
+          lastToolFailure: undefined,
+          terminationReason: undefined,
+          consumeLlmCall: () => {
+            if (llmBudget.used >= MAX_REQUEST_LLM_CALLS) throw new Error('LLM_CALL_BUDGET_EXHAUSTED');
+            llmBudget.used++;
+          },
+          startedAt: performance.now(),
         });
         return {
-          answer: privacy.restoreForAnswer(state.answer),
+          answer: state.answer,
           sources: state.sources,
           persistenceSources: state.persistenceSources,
           evidenceReferences: state.evidenceReferences,
@@ -967,7 +591,8 @@ export function createLangGraphOrchestrator(deps: {
           toolEvidence: state.toolEvidence,
           executionStatus: 'completed',
           requestId,
-          llmCalls: state.llmCalls,
+          terminationReason: state.terminationReason ?? 'completed',
+          llmCalls: llmBudget.used,
           contextRelevant: state.contextRelevant,
         };
       } finally {

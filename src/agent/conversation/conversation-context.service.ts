@@ -10,7 +10,6 @@ import { decryptCredential, encryptCredential } from '../../llm-admin/provider-c
 export const CONVERSATION_CONTEXT_LIMITS = {
   evidenceReferences: MAX_CONVERSATION_EVIDENCE_REFERENCES,
   entities: 30,
-  decisions: 20,
   summaryCharacters: 2000,
   summaryEntries: 24,
 } as const;
@@ -28,7 +27,6 @@ type ConversationContextRow = {
   ownerId: string;
   evidenceRefs: Prisma.JsonValue;
   entities: Prisma.JsonValue;
-  decisions: Prisma.JsonValue;
   activeSelection: Prisma.JsonValue | null;
   pendingToolCall: Prisma.JsonValue | null;
   summary: string | null;
@@ -67,7 +65,6 @@ export class ConversationContextService {
         select: {
           evidenceRefs: true,
           entities: true,
-          decisions: true,
           activeSelection: true,
           summary: true,
         },
@@ -187,7 +184,6 @@ export class ConversationContextService {
         ownerId: true,
         evidenceRefs: true,
         entities: true,
-        decisions: true,
         activeSelection: true,
         summary: true,
       },
@@ -217,11 +213,6 @@ export class ConversationContextService {
           ? stableUnion(previousRefs, validSources, CONVERSATION_CONTEXT_LIMITS.evidenceReferences)
           : validSources;
 
-    const decisions = stableUnion(
-      asStringList(previous?.decisions),
-      extractDecisionSentences(answer),
-      CONVERSATION_CONTEXT_LIMITS.decisions,
-    );
     const oldDocumentNames = new Set(
       previousRefs.flatMap((ref) =>
         typeof ref === 'object' && ref !== null && 'filename' in ref && typeof ref.filename === 'string'
@@ -263,7 +254,6 @@ export class ConversationContextService {
         ownerId: principal.userId,
         evidenceRefs: refs as Prisma.InputJsonValue,
         entities: entities as Prisma.InputJsonValue,
-        decisions: decisions as Prisma.InputJsonValue,
         summary,
         activeSelection:
           activeSelection === undefined ? Prisma.DbNull : (activeSelection as Prisma.InputJsonValue),
@@ -271,7 +261,6 @@ export class ConversationContextService {
       update: {
         evidenceRefs: refs as Prisma.InputJsonValue,
         entities: entities as Prisma.InputJsonValue,
-        decisions: decisions as Prisma.InputJsonValue,
         summary,
         activeSelection:
           activeSelection === undefined ? Prisma.DbNull : (activeSelection as Prisma.InputJsonValue),

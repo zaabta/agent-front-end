@@ -43,9 +43,11 @@ export async function invokeStructuredOutput<T>(options: {
   requestId: string;
   invoke: (messages: unknown[]) => Promise<unknown>;
   messages: unknown[];
+  beforeAttempt?: () => void;
 }): Promise<{ parsed: T; raw: unknown; attempts: number }> {
   let messages = options.messages;
   for (let attempt = 1; attempt <= 2; attempt++) {
+    options.beforeAttempt?.();
     let output: unknown;
     try {
       output = await options.invoke(messages);

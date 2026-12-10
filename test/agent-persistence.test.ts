@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AgentService } from '../src/agent/agent.service.js';
+import { config } from '../src/config.js';
 
 test('unverified fallback is saved as failed and excluded from conversation evidence', async () => {
   const updates: any[] = [];
@@ -62,4 +63,26 @@ test('verified evidence references are persisted with the assistant message', as
   await service.saveAssistant('conversation', 'message', 'The price is listed in the file.', undefined, undefined, [], false, 'completed', evidenceReferences);
 
   assert.deepEqual(update.data.evidenceReferences, evidenceReferences);
+});
+
+test('SQL analytics evidence is validated before persistence and restored for follow-up context', async () => {
+  const originalUrl = config.semanticDatabaseUrl;
+  const evidence = {
+    toolId: 'sql_analytics', version: 1, input: { task: 'Count reports.' },
+    data: { rows: [{ report_count: '12' }] }, classification: 'AGGREGATE', capturedAt: new Date().toISOString(),
+  };
+  let saved: unknown;
+  const service = Object.create(AgentService.prototype) as any;
+  service.conversationContext = { setToolEvidence: async (_id: string, _principal: unknown, value: unknown) => { saved = value; } };
+
+  try {
+    config.semanticDatabaseUrl = undefined;
+    assert.deepEqual(service.parseToolEvidence([evidence]), []);
+
+    config.semanticDatabaseUrl = 'postgresql://readonly@localhost/atomic_ai_test';
+    await service.persistToolEvidence('conversation', { tenantId: 'tenant', userId: 'user' }, [evidence]);
+    assert.deepEqual(saved, [evidence]);
+  } finally {
+    config.semanticDatabaseUrl = originalUrl;
+  }
 });

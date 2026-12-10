@@ -41,8 +41,8 @@ test('conversation context merges citation-free followups and multiple document 
     { groupBy: 'department' } as any,
     false,
   );
-  const initialDecision = [...row.decisions];
   assert.equal(row.evidenceRefs.length, 2);
+  assert.equal('decisions' in row, false);
 
   await service.saveTurn(
     tx,
@@ -57,11 +57,6 @@ test('conversation context merges citation-free followups and multiple document 
     row.evidenceRefs.length,
     2,
     'citation-free related turn must retain both bounded reference hints',
-  );
-  assert.deepEqual(
-    row.decisions,
-    initialDecision,
-    'context without a new decision must retain prior decisions',
   );
   assert.equal(row.activeSelection.groupBy, 'department');
   assert.match(row.summary, /orion\.pdf/);
@@ -87,11 +82,6 @@ test('conversation context merges citation-free followups and multiple document 
   );
   assert.deepEqual(row.evidenceRefs, []);
   assert.equal(row.activeSelection, Prisma.DbNull);
-  assert.equal(
-    row.decisions.includes(initialDecision[0]),
-    true,
-    'important decisions persist across topic changes',
-  );
   assert.doesNotMatch(row.summary, /orion\.pdf|costs\.xlsx/i);
   await assert.rejects(
     () =>
@@ -169,7 +159,7 @@ test('prior Custom Tool evidence is persisted only in its tenant and owner scope
   }
 });
 
-test('conversation context bounds accumulated decisions, entities, refs, and summary', async () => {
+test('conversation context bounds accumulated entities, refs, and summary without using the legacy decisions column', async () => {
   let row: any = null;
   const model = {
     findFirst: async () => row,
@@ -193,6 +183,6 @@ test('conversation context bounds accumulated decisions, entities, refs, and sum
   }
   assert.ok(row.evidenceRefs.length <= 12);
   assert.ok(row.entities.length <= 30);
-  assert.ok(row.decisions.length <= 20);
+  assert.equal('decisions' in row, false);
   assert.ok(row.summary.length <= 2000);
 });
