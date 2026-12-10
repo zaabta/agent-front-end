@@ -47,6 +47,15 @@ export const ATOMIC_SQL_SCHEMA: SqlSchema = {
   ].map(([name,type,classification,selectable]) => [name,{type,classification,selectable}])) },
 };
 
+// Business-owned units, not inferred from SQL types or column names.
+// Unclassified measures remain unavailable for compound expression proof.
+export const ATOMIC_METRIC_UNITS: Readonly<Record<string, string>> = Object.freeze({
+  ...Object.fromEntries(['manhour', 'overtime_manhour', 'total_manhour'].map(name => [`report_assistant.reports.${name}`, 'person_hour'])),
+  'report_assistant.reports.actual_manday': 'person_day',
+  ...Object.fromEntries(['total_fm_hours', 'excess_fm_hours', 'fm_limit_hours'].map(name => [`public.fm_monthly_records.${name}`, 'person_hour'])),
+  ...Object.fromEntries(['attendance_days', 'normal_working_days'].map(name => [`public.fm_monthly_records.${name}`, 'person_day'])),
+});
+
 export const ATOMIC_SQL_BUSINESS_CONTEXT = `
 Daily reports: report_assistant.reports is the authoritative report grain. daily_reports and departments may enrich it through verified id and department_id joins. Use stored actual_quantity only grouped/filtered by one unit; never combine units. Use stored actual_manday (Adam-Gün, person-days), manhour (normal working hours), overtime_manhour (overtime hours), and total_manhour (Adam-Saat, total person-hours); total_manhour is not reconstructed. These metrics are not interchangeable, including for trends, rankings and percentage changes. Preserve the metric explicitly requested in the current question over historical context.
 Fazla Mesai: fm_monthly_records contains processed Atomic monthly data. Use stored total_fm_hours, excess_fm_hours, fm_limit_hours and limit_status; Atomic marks an exceeded monthly limit as 'limitExceeded', risk as 'riskMonthly', within limit as 'withinLimit', and unknown as 'unknownLimit'. Unknown limits stay unknown. normal_working_hours follows Atomic: 9 hours per normal day for white-collar, 7.5 for blue-collar, else NULL; a ratio must not average stored normal_fm_ratio across people. personnel may join on personnel_id; its current is_active flag is not historical activity.

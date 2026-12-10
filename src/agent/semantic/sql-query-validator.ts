@@ -1,5 +1,5 @@
 import { parse } from 'libpg-query';
-import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
+import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA, ATOMIC_METRIC_UNITS } from './atomic-sql-business-context.js';
 
 export type SqlRelation = {
   columns: Record<string, { type: string; databaseType?: string; classification: 'INTERNAL' | 'AGGREGATE' | 'PERSONAL'; selectable: boolean }>;
@@ -9,6 +9,12 @@ export type SqlRelationship =
   | { columns: string; cardinality: 'many-to-one'; many: string; one: string };
 export type SqlSchema = Record<string, SqlRelation>;
 export type SqlParameter = string | null;
+export const METRIC_AGGREGATIONS = ['sum', 'avg', 'min', 'max', 'stddev', 'stddev_pop', 'stddev_samp', 'variance', 'var_pop', 'var_samp'] as const;
+export type MetricAggregation = { measure: string; operation: typeof METRIC_AGGREGATIONS[number] };
+// Bounded composable arithmetic over direct aggregate leaves.
+export type MetricExpression = { measure: string; operation: typeof METRIC_AGGREGATIONS[number] }
+  | { constant: '100' }
+  | { operator: '+' | '-' | '*' | '/'; left: MetricExpression; right: MetricExpression };
 export type ValidatedSql = {
   sql: string;
   parameters: SqlParameter[];
@@ -31,7 +37,10 @@ export type SqlStructureSummary = {
 };
 
 type Node = Record<string, any>;
-type Source = { columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; directColumns?: Map<string, string> };
+type GrainStage = { operation: string; dimensions: string[] };
+export type MetricPeriod = { column: string; start: string; endExclusive: string };
+export type MetricGrain = { measure: string; stages: GrainStage[] };
+type Source = { temporalDimensions?: Map<string, string>; grainProofs?: Map<string, MetricGrain>; multiplied?: boolean; metricExpressions?: Map<string, string>; metricAggregations?: Map<string, Set<string>>; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; directColumns?: Map<string, string> };
 type Scope = { outputOrigins?: Map<string, Set<string>>; aliases: Map<string, Source>; ctes: Map<string, Source>; usingColumns: Set<string> };
 
 const MAX_SQL_LENGTH = 24_000;
@@ -73,7 +82,7 @@ export function getAtomicSqlCapabilities(relationships: readonly SqlRelationship
   return {
     functions: [...READ_ONLY_FUNCTIONS], operators: [...OPERATORS], casts: [...TYPES],
     maxParameters: MAX_PARAMETERS, maxRows: MAX_ROWS, maxColumns: MAX_COLUMNS,
-    relationships,
+    relationships, metricUnits: ATOMIC_METRIC_UNITS,
     restrictions: ['No set operations (UNION, INTERSECT, EXCEPT)', 'No recursive CTEs',
       'No cast modifiers or array casts', 'Bind expression constants', 'No unverified joins', 'No expression subqueries; use CTEs', 'Join keys must be direct columns; right key must retain proven uniqueness', 'No source column alias lists or lateral subqueries'],
   };
@@ -107,6 +116,10 @@ export async function validateAtomicSql(
   schema: SqlSchema,
   requiredMeasures: string[] = [],
   relationships: readonly SqlRelationship[] = getApprovedSqlRelationships(),
+  requiredAggregations: readonly MetricAggregation[] = [],
+  requiredExpressions: readonly MetricExpression[] = [],
+  requiredGrains: readonly MetricGrain[] = [],
+  requiredPeriods: readonly MetricPeriod[] = [],
 ): Promise<ValidatedSql> {
   if (typeof sql !== 'string' || !sql.trim() || sql.length > MAX_SQL_LENGTH) fail('SQL_LENGTH_INVALID');
   if (!Array.isArray(parameters) || parameters.length > MAX_PARAMETERS || parameters.some((item) => item !== null && typeof item !== 'string')) fail('SQL_PARAMETERS_INVALID');
@@ -119,6 +132,22 @@ export async function validateAtomicSql(
 
   const verifiedJoins = new Map(relationships.map((rule) => [rule.columns, rule]));
   const usedParams = new Set<number>();
+  const periodScans = new Map<string, number>();
+  const periodMatches = new Map<string, number>();
+  const validDate = (value: unknown): value is string => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
+    const date = new Date(value + 'T00:00:00Z');
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  };
+  if (requiredPeriods.length > 1) fail('SQL_SEMANTIC_PERIOD_UNSUPPORTED');
+  for (const period of requiredPeriods) {
+    const dot = period.column.lastIndexOf('.');
+    const column = schema[period.column.slice(0, dot)]?.columns[period.column.slice(dot + 1)];
+    if (!column?.selectable || column.classification !== 'INTERNAL' || (column.databaseType ?? column.type) !== 'date' ||
+        !validDate(period.start) || !validDate(period.endExclusive) || period.start >= period.endExclusive)
+      fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+  }
+
   let visitedNodes = 0;
   const visitExpression = (value: unknown, scope: Scope, outputAliases = new Set<string>(), depth = 0, fieldPath = 'query'): Set<string> => {
     if (depth > MAX_AST_DEPTH) fail('SQL_AST_DEPTH_EXCEEDED');
@@ -194,14 +223,25 @@ export async function validateAtomicSql(
         const source = validateSelect(queryPair[1], { ...outer, ctes }, depth + 1, false, false);
         const aliases = queryOutputNames(queryPair[1]);
         const cteNames = Array.isArray(cte.aliascolnames) ? cte.aliascolnames.map(str) : [];
-        if (cteNames.length && (cteNames.length !== aliases.length || cteNames.some((name) => !name))) fail('SQL_CTE_COLUMN_ALIAS_INVALID');
+        if (cteNames.length && (new Set(cteNames).size !== cteNames.length || cteNames.length !== aliases.length || cteNames.some((name) => !name))) fail('SQL_CTE_COLUMN_ALIAS_INVALID');
         const mapped = new Map<string, Set<string>>();
         const mappedTypes = new Map<string, { type: string; format?: string }>();
         const mappedUnique = new Set<string>();
+        const mappedGrains = new Map<string, MetricGrain>();
+        const mappedTemporal = new Map<string, string>();
+        const mappedExpressions = new Map<string, string>();
+        const mappedAggregations = new Map<string, Set<string>>();
         const mappedDirect = new Map<string, string>();
         const mappedClassifications = new Map<string, 'INTERNAL' | 'AGGREGATE'>();
         (cteNames.length ? cteNames as string[] : aliases).forEach((name, index) => {
+          const temporal = source.temporalDimensions?.get(aliases[index]!);
+          if (temporal) mappedTemporal.set(name, temporal);
+          const grain = source.grainProofs?.get(aliases[index]!);
+          if (grain) mappedGrains.set(name, grain);
+          const expression = source.metricExpressions?.get(aliases[index]!);
+          if (expression) mappedExpressions.set(name, expression);
           mapped.set(name, source.columns.get(aliases[index]!) ?? new Set());
+          mappedAggregations.set(name, source.metricAggregations?.get(aliases[index]!) ?? new Set());
           if (source.uniqueColumns?.has(aliases[index]!)) mappedUnique.add(name);
           const direct = source.directColumns?.get(aliases[index]!);
           if (direct) mappedDirect.set(name, direct);
@@ -209,7 +249,7 @@ export async function validateAtomicSql(
           if (type) mappedTypes.set(name, type);
           mappedClassifications.set(name, source.classifications?.get(aliases[index]!) ?? 'INTERNAL');
         });
-        ctes.set(cte.ctename, { columns: mapped, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect });
+        ctes.set(cte.ctename, { columns: mapped, temporalDimensions: mappedTemporal, grainProofs: mappedGrains, metricExpressions: mappedExpressions, metricAggregations: mappedAggregations, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect });
       }
     }
 
@@ -219,6 +259,7 @@ export async function validateAtomicSql(
     if (select.fromClause.length !== 1) fail('SQL_CROSS_JOIN_NOT_ALLOWED');
     for (const item of select.fromClause) sources.push(readFrom(item, scope, depth + 1));
 
+    verifyPeriodWhere(select.whereClause, scope);
     const targetList = select.targetList;
     if (!Array.isArray(targetList) || targetList.length < 1 || targetList.length > MAX_COLUMNS) fail('SQL_PROJECTION_INVALID');
     const names = queryOutputNames(select);
@@ -236,6 +277,7 @@ export async function validateAtomicSql(
         fail('SQL_MEASURE_UNIT_SCOPE_REQUIRED', safePath(item[1].name));
       if (finalOutput && [...origins].some(isProtectedOrigin) && !isAuthorizedIdentityAggregate(item[1].val, origins, scope))
         fail('SQL_PROTECTED_COLUMN_PROJECTION', safePath(item[1].name), 'ResTarget');
+      assertNoMultipliedAggregate(item[1].val, scope);
     }
     scope.outputOrigins = new Map(names.map((name, index) => [name, expressionOrigins(targetList[index]!.ResTarget.val, scope)]));
     if (select.whereClause !== undefined) {
@@ -273,6 +315,19 @@ export async function validateAtomicSql(
     }
     return {
       directColumns, uniqueColumns,
+      temporalDimensions: new Map(names.flatMap((name, index): Array<[string, string]> => {
+        const key = dimensionKey(targetList[index]!.ResTarget.val, scope);
+        return key?.startsWith('date_trunc:') ? [[name, key]] : [];
+      })),
+      grainProofs: new Map(names.flatMap((name, index): Array<[string, MetricGrain]> => {
+        const proof = !finalOutput && select.limitCount !== undefined ? undefined : grainProof(targetList[index]!.ResTarget.val, scope, select);
+        return proof ? [[name, proof]] : [];
+      })),
+      metricExpressions: new Map(names.flatMap((name, index): Array<[string, string]> => {
+        const proof = metricExpression(targetList[index]!.ResTarget.val, scope);
+        return proof ? [[name, proof]] : [];
+      })),
+      metricAggregations: new Map(names.map((name, index) => [name, metricAggregations(targetList[index]!.ResTarget.val, scope)])),
       columns: new Map(names.map((name, index) => [name, expressionOrigins(targetList[index]!.ResTarget.val, scope)])),
       types: new Map(names.map((name, index) => [name, inferType(targetList[index]!.ResTarget.val, scope, schema)])),
       classifications: new Map(names.map((name, index) => [name, expressionClassification(targetList[index]!.ResTarget.val, scope)])),
@@ -283,12 +338,32 @@ export async function validateAtomicSql(
   const rootSource = validateSelect(root.SelectStmt, { aliases: new Map(), ctes: new Map(), usingColumns: new Set() }, 0, true, true);
   if (usedParams.size !== parameters.length || [...usedParams].some((index) => !usedParams.has(index))) fail('SQL_PARAMETER_COUNT_MISMATCH');
   for (let i = 1; i <= parameters.length; i++) if (!usedParams.has(i)) fail('SQL_PARAMETER_COUNT_MISMATCH');
+  for (const period of requiredPeriods) if (periodScans.get(period.column) !== 1 || periodMatches.get(period.column) !== 1) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
   const projectedOrigins = new Set([...rootSource.columns.values()].flatMap((origins) => [...origins]));
   for (const measure of requiredMeasures) {
     const separator = measure.lastIndexOf(".");
     const column = schema[measure.slice(0, separator)]?.columns[measure.slice(separator + 1)];
     if (!column || column.classification !== "AGGREGATE" || !column.selectable || !projectedOrigins.has(measure))
       fail("SQL_SEMANTIC_METRIC_MISMATCH");
+  }
+  const provenAggregations = unionOrigins([...(rootSource.metricAggregations?.values() ?? [])]);
+  for (const requirement of requiredAggregations) {
+    if (!requiredMeasures.includes(requirement.measure) || !METRIC_AGGREGATIONS.includes(requirement.operation) ||
+        !provenAggregations.has(`${requirement.operation}:${requirement.measure}`)) fail('SQL_SEMANTIC_AGGREGATION_MISMATCH');
+  }
+  const expressionProofs = new Set(rootSource.metricExpressions?.values());
+  if (requiredExpressions.length > 8) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+  for (const expression of requiredExpressions) {
+    const proof = expectedExpression(expression, 0);
+    expressionUnit(expression);
+    if (!('operator' in expression) || !expressionContainsMeasure(expression) || !expressionProofs.has(proof))
+      fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+  }
+  if (requiredGrains.length > 8) fail('SQL_SEMANTIC_GRAIN_MISMATCH');
+  for (const requirement of requiredGrains) {
+    if (!requiredMeasures.includes(requirement.measure) || !requirement.stages.length || requirement.stages.length > 3 ||
+        ![...(rootSource.grainProofs?.values() ?? [])].some((proof) => grainKey(proof) === grainKey(requirement)))
+      fail('SQL_SEMANTIC_GRAIN_MISMATCH');
   }
   const targetList = root.SelectStmt.targetList as any[];
   const columns = targetList.map((entry) => {
@@ -325,6 +400,8 @@ export async function validateAtomicSql(
       const relation = `${node.schemaname ?? ''}.${tableName}`;
       const metadata = schema[relation];
       if (!node.schemaname || !ALLOWED_RELATIONS.has(relation) || !metadata) fail('SQL_RELATION_NOT_ALLOWED', safePath(relation));
+      for (const period of requiredPeriods) if (period.column.startsWith(relation + '.'))
+        periodScans.set(period.column, (periodScans.get(period.column) ?? 0) + 1);
       const columns = new Map(Object.entries(metadata.columns).map(([name]) => [name, new Set([`${relation}.${name}`])]));
       const types = new Map(Object.entries(metadata.columns).map(([name, column]) => [name, {
         type: /date|timestamp/i.test(column.type) ? 'string' : /int|numeric|decimal|real|double/i.test(column.type) ? 'number' : /bool/i.test(column.type) ? 'boolean' : 'string',
@@ -386,11 +463,199 @@ export async function validateAtomicSql(
         if (!rightKey) fail('SQL_JOIN_UNIQUENESS_NOT_PROVEN', 'quals', 'JoinExpr');
       }
       if (node.quals) visitExpression(node.quals, joined, new Set(), depth + 1);
+      // A unique right key protects left rows, not right-side measures.
+      // Only a single, proven unique left source can establish the reverse guarantee.
+      const reverseUnique = leftScope.aliases.size === 1 && relationshipPairs.some(([a, b]) =>
+        [...(left.directColumns ?? [])].some(([column, origin]) => (origin === a || origin === b) && left.uniqueColumns?.has(column)));
+      if (!reverseUnique) for (const source of rightScope.aliases.values()) source.multiplied = true;
       scope.aliases = joined.aliases;
       for (const name of joined.usingColumns) scope.usingColumns.add(name);
       return combineColumns(left, right, joined.usingColumns);
     }
     fail('SQL_FROM_FORM_NOT_ALLOWED', safePath(kind));
+  }
+
+  function verifyPeriodWhere(value: unknown, scope: Scope): void {
+    if (!requiredPeriods.length || value === undefined) return;
+    const conjuncts = (item: unknown): unknown[] => {
+      const node = oneNode(item);
+      return node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args)
+        ? node[1].args.flatMap(conjuncts) : [item];
+    };
+    for (const period of requiredPeriods) {
+      let lower = 0, upper = 0;
+      for (const item of conjuncts(value)) {
+        if (!expressionOrigins(item, scope).has(period.column)) continue;
+        const expr = oneNode(item);
+        if (expr?.[0] !== 'A_Expr' || expr[1].kind !== 'AEXPR_OP') fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        const ref = directReference(expr[1].lexpr, scope);
+        const cast = oneNode(expr[1].rexpr);
+        const param = cast?.[0] === 'TypeCast' && typeName(cast[1].typeName) === 'date' ? oneNode(cast[1].arg) : undefined;
+        if (!ref || ref.source.directColumns?.get(ref.column) !== period.column || param?.[0] !== 'ParamRef') fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        const bound = parameters[Number(param[1].number) - 1];
+        const op = operatorName(expr[1]);
+        if (op === '>=' && bound === period.start) lower++;
+        else if (op === '<' && bound === period.endExclusive) upper++;
+        else fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+      }
+      if (lower || upper) {
+        if (lower !== 1 || upper !== 1 || ![...scope.aliases.values()].some(source => (source as any).relation === period.column.slice(0, period.column.lastIndexOf('.')))) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        periodMatches.set(period.column, (periodMatches.get(period.column) ?? 0) + 1);
+      }
+    }
+  }
+  function grainKey(proof: MetricGrain): string {
+    return JSON.stringify([proof.measure, proof.stages.map(stage => [stage.operation, [...stage.dimensions].sort()])]);
+  }
+  function dimensionKey(value: unknown, scope: Scope): string | undefined {
+    const ref = directReference(value, scope);
+    if (ref) return ref.source.temporalDimensions?.get(ref.column) ?? ref.source.directColumns?.get(ref.column);
+    const call = oneNode(value);
+    if (call?.[0] !== 'FuncCall' || functionName(call[1]) !== 'date_trunc') return undefined;
+    const node = call[1];
+    if (node.args?.length !== 2 || node.over || node.agg_filter || node.agg_distinct || node.agg_order || node.agg_star || node.agg_within_group) return undefined;
+    const cast = oneNode(node.args[0]);
+    if (cast?.[0] !== 'TypeCast' || typeName(cast[1].typeName) !== 'text') return undefined;
+    const param = oneNode(cast[1].arg);
+    if (param?.[0] !== 'ParamRef') return undefined;
+    const period = parameters[Number(param[1].number) - 1];
+    if (!period || !['day', 'month', 'quarter', 'year'].includes(period)) return undefined;
+    // Explicit timestamp cast on a date column avoids session-timezone semantics.
+    const dateCast = oneNode(node.args[1]);
+    if (dateCast?.[0] !== 'TypeCast' || !['timestamp', 'timestamp without time zone'].includes(typeName(dateCast[1].typeName))) return undefined;
+    const dateRef = directReference(dateCast[1].arg, scope);
+    const origin = dateRef?.source.directColumns?.get(dateRef.column);
+    if (!origin) return undefined;
+    const dot = origin.lastIndexOf('.');
+    const column = schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)];
+    if (!column?.selectable || column.classification !== 'INTERNAL' || (column.databaseType ?? column.type) !== 'date') return undefined;
+    return `date_trunc:${period}:${origin}`;
+  }
+  function grainProof(value: unknown, scope: Scope, select: Node): MetricGrain | undefined {
+    // Reject proof through row truncation, DISTINCT or post-aggregation filtering.
+    if (select.distinctClause || select.havingClause || select.limitOffset) return undefined;
+    const ref = directReference(value, scope);
+    if (ref) return !ref.source.multiplied && !select.groupClause ? ref.source.grainProofs?.get(ref.column) : undefined;
+    const call = oneNode(value);
+    if (call?.[0] !== 'FuncCall') return undefined;
+    const node = call[1];
+    const operation = functionName(node);
+    if (!METRIC_AGGREGATIONS.some(name => name === operation) || node.agg_distinct || node.agg_filter || node.over || node.agg_order || node.agg_within_group || node.args?.length !== 1) return undefined;
+    const operand = directReference(node.args[0], scope);
+    if (!operand || operand.source.multiplied) return undefined;
+    const dimensions = (select.groupClause ?? []).map((item: unknown) => dimensionKey(item, scope));
+    if (dimensions.some((item: unknown) => !item) || new Set(dimensions).size !== dimensions.length) return undefined;
+    const previous = operand.source.grainProofs?.get(operand.column);
+    const measure = previous?.measure ?? operand.source.directColumns?.get(operand.column);
+    if (!measure) return undefined;
+    if (previous && dimensions.some((item: string) => !previous.stages.at(-1)?.dimensions.includes(item))) return undefined;
+    return { measure, stages: [...(previous?.stages ?? []), { operation, dimensions }] };
+  }
+  function assertNoMultipliedAggregate(value: unknown, scope: Scope): void {
+    const current = oneNode(value);
+    if (current?.[0] === 'FuncCall' && METRIC_AGGREGATIONS.some(name => name === functionName(current[1]))) {
+      const inspect = (item: unknown): boolean => {
+        const ref = directReference(item, scope);
+        if (ref) return Boolean(ref.source.multiplied);
+        if (Array.isArray(item)) return item.some(inspect);
+        return record(item) && Object.values(item).some(inspect);
+      };
+      if (inspect(current[1].args)) fail('SQL_SEMANTIC_GRAIN_FANOUT');
+    }
+    if (Array.isArray(value)) value.forEach(item => assertNoMultipliedAggregate(item, scope));
+    else if (record(value)) Object.values(value).forEach(item => assertNoMultipliedAggregate(item, scope));
+  }
+
+  // Dimension algebra is intentionally conservative: unknown business units
+  // cannot be used in a proven compound expression. Variance squares units.
+  function expressionUnit(expression: MetricExpression, depth = 0): Map<string, number> {
+    if (depth > 5 || !record(expression)) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+    if ('measure' in expression) {
+      const unit = ATOMIC_METRIC_UNITS[expression.measure];
+      if (!unit) fail('SQL_SEMANTIC_UNIT_UNKNOWN');
+      return new Map([[unit, ['variance', 'var_pop', 'var_samp'].includes(expression.operation) ? 2 : 1]]);
+    }
+    if ('constant' in expression) return new Map();
+    const left = expressionUnit(expression.left, depth + 1);
+    const right = expressionUnit(expression.right, depth + 1);
+    if (expression.operator === '+' || expression.operator === '-') {
+      if (left.size !== right.size || [...left].some(([unit, power]) => right.get(unit) !== power))
+        fail('SQL_SEMANTIC_UNIT_MISMATCH');
+      return left;
+    }
+    for (const [unit, power] of right) {
+      const next = (left.get(unit) ?? 0) + (expression.operator === '/' ? -power : power);
+      if (next === 0) left.delete(unit); else left.set(unit, next);
+    }
+    return left;
+  }
+
+  function expectedExpression(expression: MetricExpression, depth: number): string {
+    if (depth > 5 || !record(expression)) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+    if ('measure' in expression) {
+      if (!requiredMeasures.includes(expression.measure) || !METRIC_AGGREGATIONS.includes(expression.operation)) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+      return JSON.stringify([expression.operation, expression.measure]);
+    }
+    if ('constant' in expression && expression.constant === '100') return '100';
+    if ('operator' in expression && ['+', '-', '*', '/'].includes(expression.operator))
+      return JSON.stringify([expression.operator, expectedExpression(expression.left, depth + 1), expectedExpression(expression.right, depth + 1)]);
+    return fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+  }
+  function expressionContainsMeasure(expression: MetricExpression): boolean {
+    if ('measure' in expression) return true;
+    return 'operator' in expression && (expressionContainsMeasure(expression.left) || expressionContainsMeasure(expression.right));
+  }
+  function numericParameter(value: unknown, expected: string): boolean {
+    const cast = oneNode(value);
+    if (cast?.[0] !== 'TypeCast' || typeName(cast[1].typeName) !== 'numeric') return false;
+    const param = oneNode(cast[1].arg);
+    return param?.[0] === 'ParamRef' && parameters[Number(param[1].number) - 1] === expected;
+  }
+  function metricExpression(value: unknown, scope: Scope, depth = 0): string | undefined {
+    if (depth > 8) return undefined;
+    const ref = directReference(value, scope);
+    if (ref) return ref.source.metricExpressions?.get(ref.column);
+    const current = oneNode(value);
+    if (!current) return undefined;
+    const [kind, node] = current;
+    if (numericParameter(value, '100')) return '100';
+    if (kind === 'TypeCast') return typeName(node.typeName) === 'numeric' ? metricExpression(node.arg, scope, depth + 1) : undefined;
+    if (kind === 'FuncCall') {
+      const proof = [...metricAggregations(value, scope)][0];
+      if (!proof) return undefined;
+      const separator = proof.indexOf(':');
+      return JSON.stringify([proof.slice(0, separator), proof.slice(separator + 1)]);
+    }
+    if (kind !== 'A_Expr' || node.kind !== 'AEXPR_OP') return undefined;
+    const operator = operatorName(node);
+    if (!['+', '-', '*', '/'].includes(operator)) return undefined;
+    let right = node.rexpr;
+    if (operator === '/') {
+      const guard = oneNode(right);
+      if (guard?.[0] !== 'A_Expr' || guard[1].kind !== 'AEXPR_NULLIF' || !numericParameter(guard[1].rexpr, '0')) return undefined;
+      // Require explicit numeric cast on numerator to avoid integer division.
+      const numerator = oneNode(node.lexpr);
+      if (numerator?.[0] !== 'TypeCast' || typeName(numerator[1].typeName) !== 'numeric') return undefined;
+      right = guard[1].lexpr;
+    }
+    const left = metricExpression(operator === '/' ? oneNode(node.lexpr)![1].arg : node.lexpr, scope, depth + 1);
+    const rhs = metricExpression(right, scope, depth + 1);
+    return left && rhs ? JSON.stringify([operator, left, rhs]) : undefined;
+  }
+
+  // Conservative proof: only direct aggregate operands, propagated through direct projections.
+  // Do not infer an operation from a filter, CASE condition, or unrelated expression.
+  function metricAggregations(value: unknown, scope: Scope): Set<string> {
+    const ref = directReference(value, scope);
+    if (ref) return new Set(ref.source.metricAggregations?.get(ref.column) ?? []);
+    const current = oneNode(value);
+    if (current?.[0] !== 'FuncCall') return new Set();
+    const node = current[1];
+    const operation = functionName(node);
+    if (!METRIC_AGGREGATIONS.some((name) => name === operation) || node.agg_distinct || node.agg_filter || node.over || node.args?.length !== 1) return new Set();
+    const operand = directReference(node.args[0], scope);
+    const origin = operand?.source.directColumns?.get(operand.column);
+    return origin ? new Set([`${operation}:${origin}`]) : new Set();
   }
 
   function expressionOrigins(value: unknown, scope: Scope, outputAliases = new Set<string>()): Set<string> {

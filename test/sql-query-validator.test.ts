@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { describeAtomicSqlStructure, getApprovedSqlRelationships, getAtomicSqlCapabilities, validateAtomicSql, type SqlSchema } from '../src/agent/semantic/sql-query-validator.js';
+import { describeAtomicSqlStructure, getApprovedSqlRelationships, getAtomicSqlCapabilities, validateAtomicSql, type MetricAggregation, type SqlSchema } from '../src/agent/semantic/sql-query-validator.js';
 
 const schema: SqlSchema = {
   'report_assistant.reports': { columns: {
@@ -23,6 +23,9 @@ const schema: SqlSchema = {
     personnel_id: { type: 'uuid', classification: 'PERSONAL', selectable: false },
     year: { type: 'integer', classification: 'INTERNAL', selectable: true },
     month: { type: 'integer', classification: 'INTERNAL', selectable: true },
+    excess_fm_hours: { type: 'numeric', classification: 'AGGREGATE', selectable: true },
+    attendance_days: { type: 'numeric', classification: 'AGGREGATE', selectable: true },
+    fm_record_count: { type: 'integer', classification: 'AGGREGATE', selectable: true },
     limit_status: { type: 'text', classification: 'INTERNAL', selectable: true },
     total_fm_hours: { type: 'numeric', classification: 'AGGREGATE', selectable: true },
   } },
@@ -76,6 +79,165 @@ test('rejects SQL that does not project the required business measures', async (
     'SELECT sum(f.total_fm_hours) AS total_hours FROM public.fm_monthly_records f LIMIT 1',
     [], schema, ['public.fm_monthly_records.personnel_id'],
   ), { code: 'SQL_SEMANTIC_METRIC_MISMATCH' });
+});
+
+test('checks requested direct aggregate operations through CTE projections', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const requirements: MetricAggregation[] = [{ measure, operation: 'sum' }];
+  const query = `WITH totals AS (
+    SELECT sum(f.total_fm_hours) AS overtime FROM public.fm_monthly_records f
+  ) SELECT t.overtime AS overtime FROM totals t LIMIT 1`;
+  const result = await validateAtomicSql(query, [], schema, [measure], getApprovedSqlRelationships(), requirements);
+  assert.equal(result.columns[0]?.classification, 'AGGREGATE');
+
+  await assert.rejects(validateAtomicSql(
+    'SELECT avg(f.total_fm_hours) AS overtime FROM public.fm_monthly_records f LIMIT 1',
+    [], schema, [measure], getApprovedSqlRelationships(), requirements,
+  ), { code: 'SQL_SEMANTIC_AGGREGATION_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(f.total_fm_hours) AS overtime FROM public.fm_monthly_records f LIMIT 1',
+    [], schema, [], getApprovedSqlRelationships(), requirements,
+  ), { code: 'SQL_SEMANTIC_AGGREGATION_MISMATCH' });
+});
+
+test('checks requested arithmetic over aggregates and refuses constant-only proofs', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const expression = {
+    operator: '*',
+    left: { operator: '/', left: { measure, operation: 'sum' }, right: { measure, operation: 'sum' } },
+    right: { constant: '100' },
+  } as const;
+  const query = `SELECT (sum(f.total_fm_hours)::numeric /
+    NULLIF(sum(f.total_fm_hours)::numeric, $1::numeric)) * $2::numeric AS share
+    FROM public.fm_monthly_records f LIMIT 1`;
+  const result = await validateAtomicSql(query, ['0', '100'], schema, [measure], getApprovedSqlRelationships(), [], [expression]);
+  assert.equal(result.columns[0]?.name, 'share');
+  const throughCte = await validateAtomicSql(`WITH total AS (
+    SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f
+  ) SELECT (t.hours::numeric / NULLIF(t.hours::numeric, $1::numeric)) * $2::numeric AS share
+    FROM total t LIMIT 1`, ['0', '100'], schema, [measure], getApprovedSqlRelationships(), [], [expression]);
+  assert.equal(throughCte.columns[0]?.name, 'share');
+
+  await assert.rejects(validateAtomicSql(
+    query, ['0', '99'], schema, [measure], getApprovedSqlRelationships(), [], [expression],
+  ), { code: 'SQL_SEMANTIC_EXPRESSION_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT $1::numeric AS constant FROM public.fm_monthly_records f LIMIT 1', ['100'], schema, [], getApprovedSqlRelationships(), [], [{ constant: '100' }],
+  ), { code: 'SQL_SEMANTIC_EXPRESSION_MISMATCH' });
+});
+
+test('checks metric dimensions before accepting compound expressions', async () => {
+  const hours = 'public.fm_monthly_records.total_fm_hours';
+  const excess = 'public.fm_monthly_records.excess_fm_hours';
+  const days = 'public.fm_monthly_records.attendance_days';
+  const expression = (left: string, right: string) => ({
+    operator: '+' as const,
+    left: { measure: left, operation: 'sum' as const },
+    right: { measure: right, operation: 'sum' as const },
+  });
+  const sameUnit = expression(hours, excess);
+  const accepted = await validateAtomicSql(
+    'SELECT sum(f.total_fm_hours) + sum(f.excess_fm_hours) AS hours FROM public.fm_monthly_records f LIMIT 1',
+    [], schema, [hours, excess], getApprovedSqlRelationships(), [], [sameUnit],
+  );
+  assert.equal(accepted.columns[0]?.name, 'hours');
+
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(f.total_fm_hours) + sum(f.attendance_days) AS mixed FROM public.fm_monthly_records f LIMIT 1',
+    [], schema, [hours, days], getApprovedSqlRelationships(), [], [expression(hours, days)],
+  ), { code: 'SQL_SEMANTIC_UNIT_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(f.fm_record_count) * $1::numeric AS scaled FROM public.fm_monthly_records f LIMIT 1',
+    ['100'], schema, ['public.fm_monthly_records.fm_record_count'], getApprovedSqlRelationships(), [], [
+      { operator: '*', left: { measure: 'public.fm_monthly_records.fm_record_count', operation: 'sum' }, right: { constant: '100' } },
+    ],
+  ), { code: 'SQL_SEMANTIC_UNIT_UNKNOWN' });
+});
+
+test('proves requested aggregation grains through safe nested CTEs', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const grain = { measure, stages: [
+    { operation: 'sum', dimensions: ['public.fm_monthly_records.year', 'public.fm_monthly_records.month'] },
+    { operation: 'sum', dimensions: ['public.fm_monthly_records.year'] },
+  ] } as const;
+  const query = `WITH monthly AS (
+    SELECT f.year AS year, f.month AS month, sum(f.total_fm_hours) AS hours
+    FROM public.fm_monthly_records f GROUP BY f.year, f.month
+  ), annual AS (
+    SELECT m.year AS year, sum(m.hours) AS hours FROM monthly m GROUP BY m.year
+  ) SELECT a.year AS year, a.hours AS hours FROM annual a LIMIT 20`;
+  const accepted = await validateAtomicSql(query, [], schema, [measure], getApprovedSqlRelationships(), [], [], [grain]);
+  assert.deepEqual(accepted.columns.map(({ name }) => name), ['year', 'hours']);
+
+  await assert.rejects(validateAtomicSql(
+    query, [], schema, [measure], getApprovedSqlRelationships(), [], [], [{
+      measure, stages: [grain.stages[0], { operation: 'avg', dimensions: ['public.fm_monthly_records.year'] }],
+    }],
+  ), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
+});
+
+test('proves only approved parameterized date-truncation grains on date columns', async () => {
+  const measure = 'report_assistant.reports.actual_manday';
+  const grain = { measure, stages: [{ operation: 'sum', dimensions: [
+    'date_trunc:month:report_assistant.reports.report_date',
+  ] }] } as const;
+  const query = `WITH monthly AS (
+    SELECT date_trunc($1::text, r.report_date::timestamp) AS period, sum(r.actual_manday) AS days
+    FROM report_assistant.reports r
+    GROUP BY date_trunc($1::text, r.report_date::timestamp)
+  ) SELECT m.period AS period, m.days AS days FROM monthly m LIMIT 20`;
+  const accepted = await validateAtomicSql(query, ['month'], schema, [measure], getApprovedSqlRelationships(), [], [], [grain]);
+  assert.deepEqual(accepted.columns.map(({ name }) => name), ['period', 'days']);
+
+  await assert.rejects(validateAtomicSql(
+    query, ['week'], schema, [measure], getApprovedSqlRelationships(), [], [], [grain],
+  ), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
+});
+
+test('requires the exact parameterized date range declared by the analytical plan', async () => {
+  const period = {
+    column: 'report_assistant.reports.report_date',
+    start: '2026-10-01',
+    endExclusive: '2026-11-01',
+  };
+  const query = `SELECT sum(r.actual_manday) AS days FROM report_assistant.reports r
+    WHERE r.report_date >= $1::date AND r.report_date < $2::date LIMIT 1`;
+  const accepted = await validateAtomicSql(query, [period.start, period.endExclusive], schema,
+    ['report_assistant.reports.actual_manday'], getApprovedSqlRelationships(), [], [], [], [period]);
+  assert.equal(accepted.columns[0]?.name, 'days');
+  const throughCte = await validateAtomicSql(`WITH scoped AS (
+    SELECT r.actual_manday AS days FROM report_assistant.reports r
+    WHERE r.report_date >= $1::date AND r.report_date < $2::date
+  ) SELECT sum(s.days) AS days FROM scoped s LIMIT 1`, [period.start, period.endExclusive], schema,
+  ['report_assistant.reports.actual_manday'], getApprovedSqlRelationships(), [], [], [], [period]);
+  assert.equal(throughCte.columns[0]?.name, 'days');
+
+  await assert.rejects(validateAtomicSql(query, [period.start, '2026-12-01'], schema,
+    ['report_assistant.reports.actual_manday'], getApprovedSqlRelationships(), [], [], [], [period]), {
+    code: 'SQL_SEMANTIC_PERIOD_MISMATCH',
+  });
+  await assert.rejects(validateAtomicSql(query, ['2026-02-30', period.endExclusive], schema,
+    ['report_assistant.reports.actual_manday'], getApprovedSqlRelationships(), [], [], [], [period]), {
+    code: 'SQL_SEMANTIC_PERIOD_MISMATCH',
+  });
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(r.actual_manday) AS days FROM report_assistant.reports r LIMIT 1', [], schema,
+    ['report_assistant.reports.actual_manday'], getApprovedSqlRelationships(), [], [], [], [period],
+  ), { code: 'SQL_SEMANTIC_PERIOD_MISMATCH' });
+});
+
+test('rejects aggregates sourced from the multiplied side of a verified join', async () => {
+  const fanoutSchema: SqlSchema = {
+    ...schema,
+    'public.personnel': { columns: {
+      ...schema['public.personnel']!.columns,
+      billed_hours: { type: 'numeric', classification: 'AGGREGATE', selectable: true },
+    } },
+  };
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(p.billed_hours) AS hours FROM public.fm_monthly_records f JOIN public.personnel p ON f.personnel_id = p.id LIMIT 1',
+    [], fanoutSchema,
+  ), { code: 'SQL_SEMANTIC_GRAIN_FANOUT' });
 });
 
 test('accepts parameterized IN and BETWEEN, typed NULLIF arithmetic, and a bounded parameterized LIMIT', async () => {

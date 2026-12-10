@@ -40,3 +40,91 @@ test('repeated SQL candidates are rejected before a duplicate database execution
   assert.equal(executions, 1);
   assert.equal(llmCalls, 3);
 });
+
+test('repairs deterministic SQL validation failures without forwarding parameter values', async () => {
+  const seenPrompts: string[] = [];
+  let generatedQueries = 0;
+  let executions = 0;
+  let validatedAggregations: unknown;
+  let validatedExpressions: unknown;
+  const model = {
+    withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
+      seenPrompts.push(JSON.stringify(messages));
+      if (schema.shape?.requiredMeasures) return { parsed: {
+        requiredMeasures: ['public.fm_monthly_records.total_fm_hours'],
+        requiredAggregations: [{ measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }],
+        requiredExpressions: [{
+          operator: '*',
+          left: { operator: '/', left: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }, right: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' } },
+          right: { constant: '100' },
+        }],
+      } };
+      generatedQueries++;
+      return { parsed: generatedQueries === 1 ? {
+        sql: 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f WHERE f.year = $1::integer LIMIT 1',
+        parameters: ['secret-parameter-sentinel'],
+      } : {
+        sql: 'SELECT (sum(f.total_fm_hours)::numeric / NULLIF(sum(f.total_fm_hours)::numeric, $1::numeric)) * $2::numeric AS share FROM public.fm_monthly_records f LIMIT 1',
+        parameters: ['0', '100'],
+      } };
+    } }),
+  };
+  const result = await runAtomicSqlQuestion({
+    service: {
+      getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
+      getRelationships: () => getApprovedSqlRelationships(),
+      execute: async (_sql: string, _parameters: unknown[], _signal: AbortSignal, _measures: string[], aggregations: unknown, expressions: unknown) => {
+        executions++;
+        if (executions === 1) throw Object.assign(new Error('SQL_LITERAL_OR_STAR_NOT_ALLOWED'), { code: 'SQL_LITERAL_OR_STAR_NOT_ALLOWED' });
+        validatedAggregations = aggregations;
+        validatedExpressions = expressions;
+        return { columns: [{ name: 'hours', type: 'number' }], rows: [{ hours: '42.5' }], rowCount: 1 };
+      },
+    } as any,
+    question: 'Total overtime hours', history: [],
+    runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
+    requestId: 'sql-repair-test', signal: new AbortController().signal,
+    privacy: createPrivacyGateway(), model,
+  });
+
+  assert.equal(result.rows[0]?.hours, '42.5');
+  assert.equal(result.generationAttempts, 2);
+  assert.equal(generatedQueries, 2);
+  assert.equal(executions, 2);
+  assert.deepEqual(validatedAggregations, [{ measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }]);
+  assert.deepEqual(validatedExpressions, [{
+    operator: '*',
+    left: { operator: '/', left: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }, right: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' } },
+    right: { constant: '100' },
+  }]);
+  assert.match(seenPrompts[2]!, /rejectedCandidates/u);
+  assert.doesNotMatch(seenPrompts[2]!, /secret-parameter-sentinel/u);
+});
+
+test('does not retry non-SQL execution failures', async () => {
+  let queryCalls = 0;
+  let executions = 0;
+  const model = {
+    withStructuredOutput: (schema: any) => ({ invoke: async () => {
+      if (schema.shape?.requiredMeasures) return { parsed: { requiredMeasures: [] } };
+      queryCalls++;
+      return { parsed: { sql: 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
+    } }),
+  };
+  await assert.rejects(runAtomicSqlQuestion({
+    service: {
+      getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
+      getRelationships: () => getApprovedSqlRelationships(),
+      execute: async () => {
+        executions++;
+        throw Object.assign(new Error('SQL_EXECUTION_FAILED'), { code: 'SQL_EXECUTION_FAILED', databaseCode: '08006' });
+      },
+    } as any,
+    question: 'Report count', history: [],
+    runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
+    requestId: 'sql-connection-failure-test', signal: new AbortController().signal,
+    privacy: createPrivacyGateway(), model,
+  }), { code: 'SQL_EXECUTION_FAILED' });
+  assert.equal(queryCalls, 1);
+  assert.equal(executions, 1);
+});
