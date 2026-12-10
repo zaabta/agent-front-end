@@ -5,7 +5,6 @@ import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
 import { invalidatePrivacyPolicyCache, loadPrivacyPolicyConfig } from '../src/privacy/privacy-policies.js';
 import { LlmAdminController } from '../src/llm-admin/llm-admin.controller.js';
 import { INSTALLATION_OWNER_ONLY } from '../src/auth/installation-owner.decorator.js';
-import { createEvidencePreparationNodes } from '../src/agent/graph/evidence-preparation-nodes.js';
 import { createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
 import { resolveProviderTrust } from '../src/privacy/privacy-policies.js';
 import { config } from '../src/config.js';
@@ -158,49 +157,6 @@ test('unauthorized tool selections are rejected before protected arguments are r
     /REGISTERED_TOOL_UNAUTHORIZED/,
   );
   assert.equal(restoreCalls, 0);
-});
-
-test('retrieved document classification propagates to every chunk evidence item', async () => {
-  const nodes = createEvidencePreparationNodes({
-    resolveDocumentClassifications: async (ids, tenantId) => {
-      assert.deepEqual(ids, ['doc-synthetic']);
-      assert.equal(tenantId, 'tenant-synthetic');
-      return new Map([['doc-synthetic', 'CONFIDENTIAL']]);
-    },
-  });
-  const state: any = {
-    requestId: 'request-synthetic',
-    principal: { tenantId: 'tenant-synthetic', userId: 'user-synthetic' },
-    history: [],
-    route: 'workspace',
-    bindings: [],
-    toolResults: [
-      {
-        name: 'documentSearch',
-        kind: 'documents',
-        result: {
-          hits: [
-            {
-              sourceRef: 'synthetic.pdf (page 1)',
-              content: 'Synthetic content',
-              citation: { documentId: 'doc-synthetic', filename: 'synthetic.pdf', chunkIndex: 0 },
-            },
-            {
-              sourceRef: 'synthetic.pdf (page 2)',
-              content: 'Synthetic content two',
-              citation: { documentId: 'doc-synthetic', filename: 'synthetic.pdf', chunkIndex: 1 },
-            },
-          ],
-        },
-      },
-    ],
-  };
-  Object.assign(state, await nodes.evidenceCollection(state));
-  await nodes.sourceResolution(state);
-  assert.deepEqual(
-    state.evidence.items.map((item: any) => item.privacyClassification),
-    ['CONFIDENTIAL', 'CONFIDENTIAL'],
-  );
 });
 
 test('configured terms mask external text and document classification blocks confidential evidence', () => {

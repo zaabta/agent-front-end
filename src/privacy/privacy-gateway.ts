@@ -53,6 +53,8 @@ export function createPrivacyGateway(
     evidenceMaskingMs: 0,
     promptProtectionMs: 0,
     restorationMs: 0,
+    unresolvedReferenceCount: 0,
+    unresolvedRequestReferenceCount: 0,
     blockedRequestCount: 0,
     policyDecision: PRIVACY_ACTION.MASK as string,
     evidenceCounts: { total: 0, documents: 0, registeredTools: 0, structured: 0 },
@@ -146,6 +148,7 @@ export function createPrivacyGateway(
     typedReferences.set(reference, value);
     allowlistCache = undefined;
     if (type === 'NUMBER') numericPlaceholders.add(reference);
+    metrics.maskedValueCount++;
     return reference;
   };
   const isKnownMaskedReference = (value: string) =>
@@ -160,7 +163,7 @@ export function createPrivacyGateway(
       return value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g, '[REDACTED]');
     if (Array.isArray(value)) return value.map(removeUnresolvedReferences);
     if (value && typeof value === 'object')
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, removeUnresolvedReferences(item)]));
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [removeUnresolvedReferences(key) as string, removeUnresolvedReferences(item)]));
     return value;
   };
   const restoreFrom = (value: unknown, purposes: string[]) => {
@@ -173,11 +176,23 @@ export function createPrivacyGateway(
       ),
     );
     for (const [reference, original] of typedReferences) mappings.set(reference, original);
-    const restored = removeUnresolvedReferences(restore(value, mappings));
-    const restoredText = JSON.stringify(restored);
-    if (restoredText && /⟦VALUE:(?:STRING|NUMBER|DATE):[0-9a-f-]{36}⟧/i.test(restoredText))
-      throw new Error('INVALID_PRIVACY_REFERENCE');
-    if (sourceText !== restoredText) metrics.restoredValueCount++;
+    const restoredValues = restore(value, mappings);
+    const restoredText = JSON.stringify(restoredValues);
+    const remainingReferences = restoredText?.match(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/gi) ?? [];
+    if (remainingReferences.length) {
+      const requestReferences = new Set([
+        ...typedReferences.keys(),
+        ...[...vaults.values()].flatMap((purposeSet) => [...purposeSet].flatMap((vault) =>
+          [...(vaultState.get(vault)?.references.values() ?? [])])),
+      ]);
+      const unresolvedRequestReferences = remainingReferences.filter((reference) => requestReferences.has(reference));
+      metrics.unresolvedReferenceCount += remainingReferences.length;
+      metrics.unresolvedRequestReferenceCount += unresolvedRequestReferences.length;
+      if (unresolvedRequestReferences.length) throw new Error('INVALID_PRIVACY_REFERENCE');
+    }
+    const restored = removeUnresolvedReferences(restoredValues);
+    const cleanedText = JSON.stringify(restored);
+    if (sourceText !== cleanedText) metrics.restoredValueCount++;
     return restored;
     } finally {
       metrics.restorationMs += performance.now() - startedAt;
@@ -357,7 +372,7 @@ export function createPrivacyGateway(
         }
         if (classified === PRIVACY_CLASSIFICATION.SECRET || action === PRIVACY_ACTION.REDACT) {
           metrics.redactedValueCount++;
-          return '[REDACTED_SECRET]';
+          return classified === PRIVACY_CLASSIFICATION.SECRET ? '[REDACTED_SECRET]' : '[REDACTED]';
         }
         if (typeof item === 'string' && isKnownMaskedReference(item)) return item;
         if (action === PRIVACY_ACTION.ALLOW) {
@@ -444,6 +459,21 @@ export function createPrivacyGateway(
         blockRequest();
       }
       const invocationTerms = new Set(terms);
+      const referenceMarkers = new Map<string, string>();
+      const markerReferences = new Map<string, string>();
+      const inputText = JSON.stringify(input) ?? '';
+      const protectReferences = (value: string) => value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]+⟧/g, (reference) => {
+        if (!isKnownMaskedReference(reference)) return reference;
+        let marker = referenceMarkers.get(reference);
+        if (!marker) {
+          let index = referenceMarkers.size + 1;
+          do { marker = `⟪ICN_MASKED_VALUE_${index++}⟫`; } while (inputText.includes(marker));
+          referenceMarkers.set(reference, marker);
+          markerReferences.set(marker, reference);
+          protocolValues.add(marker);
+        }
+        return marker;
+      });
       const prepare = (value: unknown): unknown => {
         if (typeof value === 'string') {
           const textDecision = resolvePrivacyDecision(
@@ -459,12 +489,13 @@ export function createPrivacyGateway(
           if (textDecision.action === PRIVACY_ACTION.BLOCK) {
             blockRequest();
           }
+          const protectedValue = protectReferences(value);
           if (textDecision.action === PRIVACY_ACTION.REDACT && textDecision.matchingTerms.length) {
             metrics.redactedValueCount++;
-            return redact(value, { terms: textDecision.matchingTerms, mask: '[REDACTED]' });
+            return protectReferences(redact(value, { terms: textDecision.matchingTerms, mask: '[REDACTED]' }));
           }
           textDecision.matchingTerms.forEach((term) => invocationTerms.add(term));
-          return value;
+          return protectedValue;
         }
         if (Array.isArray(value)) return value.map(prepare);
         if (value && typeof value === 'object')
@@ -484,7 +515,21 @@ export function createPrivacyGateway(
       const safe = safelyRedact(prepare(input), vault);
       const normalized = normalizeReferences(safe, addVault(purpose, vault));
       metrics.promptProtectionMs += performance.now() - privacyStartedAt;
-      return model.invoke(normalized, options);
+      const response = await model.invoke(normalized, options);
+      const restoreMarkers = (value: unknown): unknown => {
+        if (typeof value === 'string') {
+          let restored = value;
+          for (const [marker, reference] of markerReferences) restored = restored.replaceAll(marker, reference);
+          return restored;
+        }
+        if (Array.isArray(value)) return value.map(restoreMarkers);
+        if (value && typeof value === 'object')
+          return Object.assign(Object.create(Object.getPrototypeOf(value)), ...Object.entries(value).map(([key, item]) => ({
+            [restoreMarkers(key) as string]: restoreMarkers(item),
+          })));
+        return value;
+      };
+      return restoreMarkers(response) as T;
     },
     restoreForTool(value: unknown, schema?: unknown): unknown {
       const mappings = new Map(

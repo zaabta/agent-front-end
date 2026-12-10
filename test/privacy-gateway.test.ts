@@ -171,7 +171,7 @@ test('the serialized OpenAI transport payload contains protected synthetic value
     globalThis.fetch = originalFetch;
   }
   assert.doesNotMatch(outbound, /Ahmet Yılmaz|102938|ali@example\.test/);
-  assert.match(outbound, /FR_/);
+  assert.match(outbound, /⟦VALUE:(?:STRING|NUMBER|DATE):/);
 });
 
 test('external prompt policies block before invoking a provider', async () => {
