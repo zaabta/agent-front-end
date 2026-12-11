@@ -3,7 +3,8 @@ import { PrismaClient } from '@prisma/client';
 import { config } from '../../config.js';
 import { assertRestrictedSemanticDatabaseRole, validateSemanticDatabaseTarget } from './semantic-analytics.service.js';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
-import { validateAtomicSql, getApprovedSqlRelationships, type MetricAggregation, type MetricExpression, type MetricGrain, type MetricPeriod, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
+import { validateAtomicSql, getApprovedSqlRelationships, type AtomicSqlSemanticContract, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
+import { verifyAtomicSqlResult } from './atomic-sql-result-verifier.js';
 
 const MAX_RESULT_ROWS = 100;
 const MAX_RESULT_BYTES = 100_000;
@@ -85,10 +86,10 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
 
   get isReady() { return this.ready; }
 
-  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal, requiredMeasures: string[] = [], requiredAggregations: readonly MetricAggregation[] = [], requiredExpressions: readonly MetricExpression[] = [], requiredGrains: readonly MetricGrain[] = [], requiredPeriods: readonly MetricPeriod[] = []) {
+  async execute(sql: string, parameters: SqlParameter[], contract: AtomicSqlSemanticContract, signal?: AbortSignal) {
     if (!this.prisma || !this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
     if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
-    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), requiredMeasures, this.getRelationships(), requiredAggregations, requiredExpressions, requiredGrains, requiredPeriods);
+    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), contract, this.getRelationships());
     try {
       const rows = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
@@ -107,8 +108,9 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
             ? (value as { toFixed: () => string }).toFixed()
           : value instanceof Date ? value.toISOString() : value,
       ])));
+      const resultVerification = verifyAtomicSqlResult(contract, validated.columns, normalizedRows, validated.limit);
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
-      return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length };
+      return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length, resultVerification };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;

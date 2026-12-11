@@ -75,6 +75,7 @@ const MAX_TOOL_EXECUTIONS = 5;
 const MAX_REQUEST_LLM_CALLS = 16;
 type ToolResult = ToolEvidenceResult;
 export type PendingToolCall = {
+  kind?: 'intent';
   toolId: string;
   args: Record<string, unknown>;
   missingFields: string[];
@@ -287,7 +288,13 @@ export function createLangGraphOrchestrator(deps: {
     const priorToolResults = planned.plan.contextRelevant && !state.toolResults.length
       ? cachedToolResults(state.toolEvidence ?? [], state.principal) : state.toolResults;
     const effectivePlan = planned.plan;
-    const rawSelections = plannedToolSelections(effectivePlan, state.message);
+    const pendingIntent = state.pendingToolCall?.kind === 'intent' ? state.pendingToolCall : null;
+    if (pendingIntent && !effectivePlan.pendingDisposition)
+      throw new Error('INTENT_DISPOSITION_REQUIRED');
+    if (pendingIntent && effectivePlan.pendingDisposition === 'resume' &&
+      ['retrieve', 'registered_tool', 'sequence'].includes(effectivePlan.operation) && !effectivePlan.resolvedRequest)
+      throw new Error('RESOLVED_REQUEST_REQUIRED');
+    const rawSelections = plannedToolSelections(effectivePlan, effectivePlan.resolvedRequest ?? state.message);
     let candidates = rawSelections;
     let priorAttempts = state.attemptedToolCalls;
     const failedCall = state.lastToolFailure;
@@ -342,8 +349,21 @@ export function createLangGraphOrchestrator(deps: {
       planNeedsTool && rawSelections.length ? 'duplicate_invocation' :
       finalPlan.operation === 'clarify' ? 'planner_requested_clarification' :
       state.lastToolFailure ? 'recovery_no_progress' : 'agent_selected_no_tool';
+    let nextPending = state.pendingToolCall;
+    if (effectivePlan.pendingDisposition === 'new_request') nextPending = null;
+    if (finalPlan.operation === 'clarify' && finalPlan.missingFields?.length && finalPlan.reply?.trim()) {
+      const previous = pendingIntent && effectivePlan.pendingDisposition === 'resume' ? pendingIntent : null;
+      // Persist user-supplied text, not model-generated tool arguments or privacy references.
+      const intent = previous ? `${previous.intent}\n${state.message}` : state.message;
+      if (intent.length > 6000 || (previous?.attempts ?? 0) >= 2)
+        throw new Error('INTENT_CLARIFICATION_LIMIT');
+      nextPending = { kind: 'intent', toolId: 'intent_clarification', args: {},
+        missingFields: finalPlan.missingFields, intent, attempts: (previous?.attempts ?? 0) + 1 };
+    } else if (finalPlan.operation === 'clarify' && !nextPending) {
+      throw new Error('INTENT_CLARIFICATION_FIELDS_REQUIRED');
+    } else if (finalPlan.operation !== 'clarify' && pendingIntent) nextPending = null;
     return {
-      ...planned, plan: finalPlan, route: finalPlan.semanticAnalyticsRelevant ? 'workspace' : finalPlan.route,
+      ...planned, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.semanticAnalyticsRelevant ? 'workspace' : finalPlan.route,
       contextRelevant: finalPlan.contextRelevant,
       catalog,
       toolResults: priorToolResults,
@@ -363,7 +383,7 @@ export function createLangGraphOrchestrator(deps: {
         terminationReason: state.terminationReason ?? (state.route === 'conversation' ? 'conversation_complete' : 'planner_selected_no_tool') };
     }
     if (state.executionAttempts >= MAX_TOOL_EXECUTIONS) return { pendingSelections: [], terminationReason: 'execution_limit' };
-    const pendingToolCall = state.pendingToolCall?.toolId === selection.id ? {
+    const pendingToolCall = state.pendingToolCall?.kind !== 'intent' && state.pendingToolCall?.toolId === selection.id ? {
       ...selection, args: { ...state.pendingToolCall.args, ...(selection.args as Record<string, unknown> ?? {}) },
     } : selection;
     const key = toolCallKey(pendingToolCall);

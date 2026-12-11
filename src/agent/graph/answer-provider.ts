@@ -143,6 +143,8 @@ export function renderSqlResult(result: ToolEvidenceResult | undefined, message:
   if (!result || result.name !== 'sql_analytics' || !result.outputSchema) return undefined;
   const data = result.result as any;
   if (data?.execution?.status !== 'completed' || !Array.isArray(data.rows) || !Array.isArray(data.columns)) return undefined;
+  if (data?.resultVerification?.status !== 'valid' ||
+      !['complete', 'not_assessed'].includes(data.resultVerification.completeness) || data.resultVerification.possibleTruncation) return undefined;
   const rowsSchema = (result.outputSchema as any).properties?.rows;
   if (!rowsSchema) return undefined;
   const protectedRows = privacy.protectEvidence(data.rows, rowsSchema, { source: 'registered-tool', classification: result.classification });

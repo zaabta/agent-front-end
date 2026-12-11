@@ -54,3 +54,42 @@ export const documentOcrText = {
     disabledOption: 'Devre dışı',
   },
 } as const;
+
+export const privacyControlsText = {
+  en: {
+    title: 'Data masking',
+    description: 'Control reversible masking for database and context data sent through AI models.',
+    masking: 'Use reversible masking when a privacy rule requires MASK',
+    maskingHelp: 'Applies across model providers. When off, protected values are redacted instead of sent raw. Privacy rules remain active.',
+    unmasking: 'Restore authorized values in answers',
+    unmaskingHelp: 'When off, protected references are shown as [REDACTED]. Secrets are never restored.',
+    saved: 'Privacy controls saved.',
+    loading: 'Loading privacy controls…',
+    unavailable: 'Privacy controls are unavailable.',
+    retry: 'Retry',
+  },
+  tr: {
+    title: 'Veri maskeleme',
+    description: 'Yapay zekâ modellerine gönderilen veritabanı ve bağlam verilerinin geri alınabilir maskelenmesini yönetin.',
+    masking: 'Gizlilik kuralı MASK istediğinde geri alınabilir maskeleme kullan',
+    maskingHelp: 'Tüm model sağlayıcılarında geçerlidir. Kapalıyken korunan değerler ham gönderilmek yerine redakte edilir; gizlilik kuralları etkin kalır.',
+    unmasking: 'Yanıtlarda izin verilen değerleri geri yükle',
+    unmaskingHelp: 'Kapalıyken korunan referanslar [REDACTED] olarak gösterilir. Gizli bilgiler hiçbir zaman geri yüklenmez.',
+    saved: 'Gizlilik ayarları kaydedildi.',
+    loading: 'Gizlilik ayarları yükleniyor…',
+    unavailable: 'Gizlilik ayarlarına erişilemiyor.',
+    retry: 'Yeniden dene',
+  },
+  ar: {
+    title: 'إخفاء البيانات',
+    description: 'تحكّم بإخفاء بيانات قاعدة البيانات والسياق قبل إرسالها إلى نماذج الذكاء الاصطناعي.',
+    masking: 'استخدم الإخفاء القابل للاستعادة عندما تفرضه سياسة الخصوصية',
+    maskingHelp: 'ينطبق على جميع مزوّدي النماذج. عند الإيقاف تُحجب القيم المحمية ولا تُرسل كما هي؛ تبقى سياسات الخصوصية فعّالة.',
+    unmasking: 'استعادة القيم المسموح بها في الإجابات',
+    unmaskingHelp: 'عند الإيقاف تظهر المراجع المحمية كـ [REDACTED]. الأسرار لا تُستعاد أبداً.',
+    saved: 'تم حفظ إعدادات الخصوصية.',
+    loading: 'جارٍ تحميل إعدادات الخصوصية…',
+    unavailable: 'إعدادات الخصوصية غير متاحة.',
+    retry: 'إعادة المحاولة',
+  },
+} as const;

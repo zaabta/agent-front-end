@@ -54,6 +54,11 @@ export class LlmAdminController {
   privacyDiagnostics(@Query('tenantId') tenantId?: string) {
     return this.service.privacyDiagnostics(tenantId);
   }
+  @Put('privacy/controls')
+  @InstallationOwnerOnly()
+  updatePrivacyControls(@Body() body: Record<string, unknown>, @Query('tenantId') tenantId: string | undefined, @CurrentPrincipal() principal: AuthPrincipal) {
+    return this.service.updatePrivacyControls(body, principal.userId, tenantId);
+  }
   @Post('privacy/policies')
   @InstallationOwnerOnly()
   createPrivacyPolicy(@Body() body: Record<string, unknown>, @Query('tenantId') tenantId: string | undefined, @CurrentPrincipal() principal: AuthPrincipal) {

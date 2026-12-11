@@ -30,5 +30,7 @@ export const privacyPolicyConfigSchema = z
   .object({
     rules: z.array(privacyPolicyRuleSchema).max(100).default([]),
     sensitiveTerms: z.array(z.string().min(1).max(200)).max(1000).default([]),
+    maskingEnabled: z.boolean().default(true),
+    unmaskingEnabled: z.boolean().default(true),
   })
   .strict();

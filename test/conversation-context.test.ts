@@ -99,6 +99,8 @@ test('conversation context merges citation-free followups and multiple document 
 });
 
 test('pending tool clarification is stored and read from tenant and owner scoped conversation context', async () => {
+  const previousKey = process.env.LLM_CREDENTIALS_ENCRYPTION_KEY;
+  process.env.LLM_CREDENTIALS_ENCRYPTION_KEY = 'b'.repeat(64);
   let row: any = null;
   const model = {
     findFirst: async ({ where }: any) =>
@@ -116,13 +118,35 @@ test('pending tool clarification is stored and read from tenant and owner scoped
     intent: 'Find the department with most overtime.',
     attempts: 1,
   };
-  await service.setPendingToolCall('conversation-a', principal, pending as any);
-  assert.deepEqual(row.pendingToolCall, pending);
+  try {
+    await service.setPendingToolCall('conversation-a', principal, pending as any);
+    assert.equal(row.pendingToolCall.version, 1);
+    assert.equal(JSON.stringify(row.pendingToolCall).includes(pending.intent), false);
+    assert.deepEqual((await service.load('conversation-a', principal))?.pendingToolCall, pending);
+    await assert.rejects(
+      service.setPendingToolCall('conversation-a', { ...principal, userId: 'other-user' } as any, null),
+      /CONVERSATION_CONTEXT_SCOPE_MISMATCH/,
+    );
+  } finally {
+    if (previousKey === undefined) delete process.env.LLM_CREDENTIALS_ENCRYPTION_KEY;
+    else process.env.LLM_CREDENTIALS_ENCRYPTION_KEY = previousKey;
+  }
+});
+
+test('legacy unencrypted pending clarifications remain readable during migration', async () => {
+  const pending = {
+    toolId: 'custom_overtime',
+    args: { year: 2026 },
+    missingFields: ['month'],
+    intent: 'Find the department with most overtime.',
+    attempts: 1,
+  };
+  const service = new ConversationContextService({
+    conversationContext: {
+      findFirst: async () => ({ pendingToolCall: pending }),
+    },
+  } as any);
   assert.deepEqual((await service.load('conversation-a', principal))?.pendingToolCall, pending);
-  await assert.rejects(
-    service.setPendingToolCall('conversation-a', { ...principal, userId: 'other-user' } as any, null),
-    /CONVERSATION_CONTEXT_SCOPE_MISMATCH/,
-  );
 });
 
 test('prior Custom Tool evidence is persisted only in its tenant and owner scoped conversation context', async () => {

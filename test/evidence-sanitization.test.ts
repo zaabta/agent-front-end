@@ -210,7 +210,7 @@ test('SQL aggregate evidence is rendered locally when the external model only re
     } } } },
   };
   const result = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
-    result: { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }], rows: [{ report_count: '200000' }], rowCount: 1, execution: { status: 'completed' } } },
+    result: { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }], rows: [{ report_count: '200000' }], rowCount: 1, resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } } },
   'Toplam kaç günlük rapor var?', privacy);
   assert.match(result ?? '', /200\.000/);
   assert.match(result ?? '', /^Report Count:/);
@@ -230,15 +230,21 @@ test('SQL renderer retains every validated column and handles nulls and malforme
     result: { columns: [
       { name: 'department_name', type: 'string', classification: 'INTERNAL' },
       { name: 'hours', type: 'number', classification: 'AGGREGATE' },
-    ], rows: [{ department_name: 'Operations', hours: '4.5' }, { department_name: 'Engineering', hours: null }], execution: { status: 'completed' } },
+    ], rows: [{ department_name: 'Operations', hours: '4.5' }, { department_name: 'Engineering', hours: null }], resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } },
   }, 'Show departments and hours', privacy);
   assert.match(answer ?? '', /1\. Department: Operations; Hours: 4\.50/);
   assert.match(answer ?? '', /2\. Department: Engineering; Hours: No value/);
 
   const malformed = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
-    result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ other: 1 }], execution: { status: 'completed' } },
+    result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ other: 1 }], resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } },
   }, 'Show hours', privacy);
   assert.equal(malformed, undefined);
+
+  const possiblyTruncated = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
+    result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ hours: '4.5' }],
+      resultVerification: { status: 'valid', completeness: 'not_assessed', possibleTruncation: true }, execution: { status: 'completed' } },
+  }, 'Show hours', privacy);
+  assert.equal(possiblyTruncated, undefined);
 });
 
 test('schema-typed dates restore with original formatting after model masking', () => {

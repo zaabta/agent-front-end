@@ -256,6 +256,10 @@ export function createPrivacyGateway(
     if (effectiveAction === PRIVACY_ACTION.BLOCK) {
       blockRequest();
     }
+    if (effectiveAction === PRIVACY_ACTION.MASK && policyConfig.maskingEnabled === false) {
+      metrics.redactedValueCount++;
+      return '[REDACTED]';
+    }
     if (effectiveAction === PRIVACY_ACTION.ALLOW) return value;
     if (effectiveAction === PRIVACY_ACTION.REDACT) {
       metrics.redactedValueCount++;
@@ -373,6 +377,11 @@ export function createPrivacyGateway(
         if (classified === PRIVACY_CLASSIFICATION.SECRET || action === PRIVACY_ACTION.REDACT) {
           metrics.redactedValueCount++;
           return classified === PRIVACY_CLASSIFICATION.SECRET ? '[REDACTED_SECRET]' : '[REDACTED]';
+        }
+        if (action === PRIVACY_ACTION.MASK && policyConfig.maskingEnabled === false &&
+          (typeof item === 'string' || typeof item === 'number')) {
+          metrics.redactedValueCount++;
+          return '[REDACTED]';
         }
         if (typeof item === 'string' && isKnownMaskedReference(item)) return item;
         if (action === PRIVACY_ACTION.ALLOW) {
@@ -559,6 +568,7 @@ export function createPrivacyGateway(
       return restoreFrom(restoreTypes(value, schema as Schema), ['planner', 'evidence', 'prompt']);
     },
     restoreForAnswer<T>(value: T): T {
+      if (policyConfig.unmaskingEnabled === false) return removeUnresolvedReferences(value) as T;
       return restoreFrom(value, ['answer', 'clarification', 'planner', 'router', 'evidence', 'prompt']) as T;
     },
     snapshotMetrics() {

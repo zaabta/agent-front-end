@@ -29,7 +29,12 @@ export type {
   PrivacyProviderTrust,
 } from './privacy.types.js';
 
-export const EMPTY_PRIVACY_POLICY_CONFIG: PrivacyPolicyConfig = { rules: [], sensitiveTerms: [] };
+export const EMPTY_PRIVACY_POLICY_CONFIG: PrivacyPolicyConfig = {
+  rules: [],
+  sensitiveTerms: [],
+  maskingEnabled: true,
+  unmaskingEnabled: true,
+};
 export function parsePrivacyPolicyConfig(input: unknown): PrivacyPolicyConfig {
   const parsed = privacyPolicyConfigSchema.safeParse(input);
   if (!parsed.success) throw new Error(PRIVACY_ERRORS.POLICY_INVALID);

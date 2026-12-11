@@ -1,5 +1,9 @@
 import { parse } from 'libpg-query';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA, ATOMIC_METRIC_UNITS } from './atomic-sql-business-context.js';
+import { METRIC_AGGREGATIONS } from './semantic.constants.js';
+import { atomicSqlSemanticContractSchema, contractMeasureRequirements, type AtomicSqlSemanticContract, type MetricAggregation, type MetricExpression, type MetricGrain, type MetricPeriod } from './atomic-sql-semantic-contract.js';
+export type { AtomicSqlSemanticContract, MetricAggregation, MetricExpression, MetricGrain, MetricPeriod } from './atomic-sql-semantic-contract.js';
+export { METRIC_AGGREGATIONS } from './semantic.constants.js';
 
 export type SqlRelation = {
   columns: Record<string, { type: string; databaseType?: string; classification: 'INTERNAL' | 'AGGREGATE' | 'PERSONAL'; selectable: boolean }>;
@@ -9,15 +13,10 @@ export type SqlRelationship =
   | { columns: string; cardinality: 'many-to-one'; many: string; one: string };
 export type SqlSchema = Record<string, SqlRelation>;
 export type SqlParameter = string | null;
-export const METRIC_AGGREGATIONS = ['sum', 'avg', 'min', 'max', 'stddev', 'stddev_pop', 'stddev_samp', 'variance', 'var_pop', 'var_samp'] as const;
-export type MetricAggregation = { measure: string; operation: typeof METRIC_AGGREGATIONS[number] };
-// Bounded composable arithmetic over direct aggregate leaves.
-export type MetricExpression = { measure: string; operation: typeof METRIC_AGGREGATIONS[number] }
-  | { constant: '100' }
-  | { operator: '+' | '-' | '*' | '/'; left: MetricExpression; right: MetricExpression };
 export type ValidatedSql = {
   sql: string;
   parameters: SqlParameter[];
+  limit: number;
   columns: Array<{ name: string; type: string; format?: string; classification: 'INTERNAL' | 'AGGREGATE' }>;
 };
 export type SqlStructureSummary = {
@@ -37,10 +36,9 @@ export type SqlStructureSummary = {
 };
 
 type Node = Record<string, any>;
-type GrainStage = { operation: string; dimensions: string[] };
-export type MetricPeriod = { column: string; start: string; endExclusive: string };
-export type MetricGrain = { measure: string; stages: GrainStage[] };
-type Source = { temporalDimensions?: Map<string, string>; grainProofs?: Map<string, MetricGrain>; multiplied?: boolean; metricExpressions?: Map<string, string>; metricAggregations?: Map<string, Set<string>>; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; directColumns?: Map<string, string> };
+type GrainStage = MetricGrain['stages'][number];
+type PeriodScan = { id: string; column: string; matched: boolean };
+type Source = { physicalRelation?: string; periodLineage?: readonly PeriodScan[]; temporalDimensions?: Map<string, string>; grainProofs?: Map<string, MetricGrain>; windowProofs?: Map<string, string>; comparisonProofs?: Map<string, string>; multiplied?: boolean; metricExpressions?: Map<string, string>; metricAggregations?: Map<string, Set<string>>; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; directColumns?: Map<string, string>; groupDimensions?: Set<string> };
 type Scope = { outputOrigins?: Map<string, Set<string>>; aliases: Map<string, Source>; ctes: Map<string, Source>; usingColumns: Set<string> };
 
 const MAX_SQL_LENGTH = 24_000;
@@ -114,13 +112,12 @@ export async function validateAtomicSql(
   sql: string,
   parameters: SqlParameter[],
   schema: SqlSchema,
-  requiredMeasures: string[] = [],
+  contract: AtomicSqlSemanticContract,
   relationships: readonly SqlRelationship[] = getApprovedSqlRelationships(),
-  requiredAggregations: readonly MetricAggregation[] = [],
-  requiredExpressions: readonly MetricExpression[] = [],
-  requiredGrains: readonly MetricGrain[] = [],
-  requiredPeriods: readonly MetricPeriod[] = [],
 ): Promise<ValidatedSql> {
+  const parsedContract = atomicSqlSemanticContractSchema.safeParse(contract);
+  if (!parsedContract.success) fail('SQL_SEMANTIC_CONTRACT_INVALID');
+  contract = parsedContract.data;
   if (typeof sql !== 'string' || !sql.trim() || sql.length > MAX_SQL_LENGTH) fail('SQL_LENGTH_INVALID');
   if (!Array.isArray(parameters) || parameters.length > MAX_PARAMETERS || parameters.some((item) => item !== null && typeof item !== 'string')) fail('SQL_PARAMETERS_INVALID');
   let parsed: any;
@@ -131,15 +128,25 @@ export async function validateAtomicSql(
   if (!record(root) || Object.keys(root).length !== 1 || !root.SelectStmt) fail('SQL_SELECT_REQUIRED');
 
   const verifiedJoins = new Map(relationships.map((rule) => [rule.columns, rule]));
+  const requiredMeasures = contractMeasureRequirements(contract);
+  const requiredAggregations: MetricAggregation[] = contract.operations.flatMap((operation) =>
+    operation.kind === 'aggregate' && !operation.stages.length
+      ? [{ measure: operation.measure, operation: operation.operation }] : []);
+  const requiredExpressions: MetricExpression[] = contract.operations.flatMap((operation) => operation.kind === 'expression' ? [operation.expression] : []);
+  const requiredGrains: MetricGrain[] = contract.operations.flatMap((operation) => operation.kind === 'aggregate' && operation.stages.length
+    ? [{ measure: operation.measure, stages: operation.stages }] : []);
+  const requiredPeriods: MetricPeriod[] = contract.periods;
   const usedParams = new Set<number>();
-  const periodScans = new Map<string, number>();
-  const periodMatches = new Map<string, number>();
+  const periodScans: PeriodScan[] = [];
+  const matchedContractFilters = new Set<number>();
+  let finalResultLimit: number | undefined;
   const validDate = (value: unknown): value is string => {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
     const date = new Date(value + 'T00:00:00Z');
     return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
   };
-  if (requiredPeriods.length > 1) fail('SQL_SEMANTIC_PERIOD_UNSUPPORTED');
+  if (contract.result.periodOutputs.length && !contract.operations.some((operation) => operation.kind === 'comparison'))
+    fail('SQL_SEMANTIC_PERIOD_MISMATCH');
   for (const period of requiredPeriods) {
     const dot = period.column.lastIndexOf('.');
     const column = schema[period.column.slice(0, dot)]?.columns[period.column.slice(dot + 1)];
@@ -147,7 +154,6 @@ export async function validateAtomicSql(
         !validDate(period.start) || !validDate(period.endExclusive) || period.start >= period.endExclusive)
       fail('SQL_SEMANTIC_PERIOD_MISMATCH');
   }
-
   let visitedNodes = 0;
   const visitExpression = (value: unknown, scope: Scope, outputAliases = new Set<string>(), depth = 0, fieldPath = 'query'): Set<string> => {
     if (depth > MAX_AST_DEPTH) fail('SQL_AST_DEPTH_EXCEEDED');
@@ -169,6 +175,8 @@ export async function validateAtomicSql(
         usedParams.add(index);
         return new Set();
       }
+      if (kind === 'FuncCall' && node.over && !contract.operations.some((operation) =>
+        operation.kind === 'window' && fieldPath === `targetList.${operation.output}`)) fail('SQL_SEMANTIC_OPERATION_UNSUPPORTED');
       if (kind === 'FuncCall') {
         validateFunction(node);
         return unionOrigins(Object.entries(node).map(([key, item]) => visitExpression(item, scope, outputAliases, depth + 1, `${fieldPath}.${key}`)));
@@ -228,6 +236,8 @@ export async function validateAtomicSql(
         const mappedTypes = new Map<string, { type: string; format?: string }>();
         const mappedUnique = new Set<string>();
         const mappedGrains = new Map<string, MetricGrain>();
+        const mappedWindows = new Map<string, string>();
+        const mappedComparisons = new Map<string, string>();
         const mappedTemporal = new Map<string, string>();
         const mappedExpressions = new Map<string, string>();
         const mappedAggregations = new Map<string, Set<string>>();
@@ -238,6 +248,10 @@ export async function validateAtomicSql(
           if (temporal) mappedTemporal.set(name, temporal);
           const grain = source.grainProofs?.get(aliases[index]!);
           if (grain) mappedGrains.set(name, grain);
+          const window = source.windowProofs?.get(aliases[index]!);
+          if (window) mappedWindows.set(name, window);
+          const comparison = source.comparisonProofs?.get(aliases[index]!);
+          if (comparison) mappedComparisons.set(name, comparison);
           const expression = source.metricExpressions?.get(aliases[index]!);
           if (expression) mappedExpressions.set(name, expression);
           mapped.set(name, source.columns.get(aliases[index]!) ?? new Set());
@@ -249,7 +263,7 @@ export async function validateAtomicSql(
           if (type) mappedTypes.set(name, type);
           mappedClassifications.set(name, source.classifications?.get(aliases[index]!) ?? 'INTERNAL');
         });
-        ctes.set(cte.ctename, { columns: mapped, temporalDimensions: mappedTemporal, grainProofs: mappedGrains, metricExpressions: mappedExpressions, metricAggregations: mappedAggregations, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect });
+        ctes.set(cte.ctename, { columns: mapped, temporalDimensions: mappedTemporal, grainProofs: mappedGrains, windowProofs: mappedWindows, comparisonProofs: mappedComparisons, metricExpressions: mappedExpressions, metricAggregations: mappedAggregations, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, periodLineage: source.periodLineage, uniqueColumns: mappedUnique, directColumns: mappedDirect });
       }
     }
 
@@ -258,6 +272,9 @@ export async function validateAtomicSql(
     if (!Array.isArray(select.fromClause) || !select.fromClause.length) fail('SQL_SOURCE_REQUIRED', 'fromClause', 'SelectStmt');
     if (select.fromClause.length !== 1) fail('SQL_CROSS_JOIN_NOT_ALLOWED');
     for (const item of select.fromClause) sources.push(readFrom(item, scope, depth + 1));
+    // A later filter changes the aggregate population, which the contract cannot assign to a separate stage.
+    if (select.whereClause !== undefined && sources.some((source) => source.grainProofs?.size))
+      fail('SQL_SEMANTIC_GRAIN_MISMATCH');
 
     verifyPeriodWhere(select.whereClause, scope);
     const targetList = select.targetList;
@@ -293,6 +310,7 @@ export async function validateAtomicSql(
       if (finalOutput && expressionHasProtectedOrigin(select.groupClause, scope, aliases)) fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED', 'groupClause', 'GroupClause');
     }
     for (const key of ['distinctClause', 'windowClause']) if (select[key] !== undefined) {
+      if (key === 'windowClause') fail('SQL_SEMANTIC_OPERATION_UNSUPPORTED');
       visitExpression(select[key], scope, aliases, depth + 1);
       if (finalOutput && expressionHasProtectedOrigin(select[key], scope, aliases)) fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED', key, key === 'distinctClause' ? 'DistinctClause' : 'WindowDef');
     }
@@ -300,7 +318,10 @@ export async function validateAtomicSql(
       visitExpression(select.sortClause, scope, aliases, depth + 1);
       if (finalOutput && expressionHasProtectedOrigin(select.sortClause, scope, aliases)) fail('SQL_PERSONAL_SORT_NOT_ALLOWED', 'sortClause', 'SortClause');
     }
-    if (select.limitCount !== undefined) validateLimit(select.limitCount, parameters, usedParams, MAX_ROWS, 'limitCount');
+    if (select.limitCount !== undefined) {
+      const limit = validateLimit(select.limitCount, parameters, usedParams, MAX_ROWS, 'limitCount');
+      if (finalOutput) finalResultLimit = limit;
+    }
     else if (requireLimit) fail('SQL_RESULT_LIMIT_REQUIRED');
     if (select.limitOffset !== undefined) validateLimit(select.limitOffset, parameters, usedParams, 1_000, 'limitOffset', true);
     const directColumns = new Map<string, string>();
@@ -312,9 +333,21 @@ export async function validateAtomicSql(
       if (origin) directColumns.set(name, origin);
       if (scope.aliases.size === 1 && !select.groupClause && !select.havingClause &&
           !targetList.some((target: unknown) => containsAggregate(target)) && ref.source.uniqueColumns?.has(ref.column)) uniqueColumns.add(name);
+      const grouped = (select.groupClause ?? []).some((item: unknown) => dimensionKey(item, scope) === dimensionKey(targetList[index]!.ResTarget.val, scope));
+      if (grouped) uniqueColumns.add(name);
     }
+    verifyContractFilters(select.whereClause, scope);
     return {
       directColumns, uniqueColumns,
+      groupDimensions: new Set([
+        ...(select.groupClause ?? []).map((item: unknown) => dimensionKey(item, scope)).filter((key: unknown): key is string => typeof key === 'string'),
+        ...names.flatMap((name, index) => {
+          const ref = directReference(targetList[index]!.ResTarget.val, scope);
+          return ref?.source.uniqueColumns?.has(ref.column)
+            ? [ref.source.temporalDimensions?.get(ref.column) ?? ref.source.directColumns?.get(ref.column)].filter((key): key is string => Boolean(key)) : [];
+        }),
+      ]),
+      periodLineage: [...scope.aliases.values()].flatMap(source => source.periodLineage ?? []),
       temporalDimensions: new Map(names.flatMap((name, index): Array<[string, string]> => {
         const key = dimensionKey(targetList[index]!.ResTarget.val, scope);
         return key?.startsWith('date_trunc:') ? [[name, key]] : [];
@@ -323,8 +356,19 @@ export async function validateAtomicSql(
         const proof = !finalOutput && select.limitCount !== undefined ? undefined : grainProof(targetList[index]!.ResTarget.val, scope, select);
         return proof ? [[name, proof]] : [];
       })),
+      windowProofs: new Map(names.flatMap((name, index): Array<[string, string]> => {
+        const proof = windowProof(targetList[index]!.ResTarget.val, scope);
+        return proof ? [[name, proof]] : [];
+      })),
+      comparisonProofs: new Map(names.flatMap((name, index): Array<[string, string]> => {
+        const proof = comparisonProof(targetList[index]!.ResTarget.val, scope);
+        return proof ? [[name, proof]] : [];
+      })),
       metricExpressions: new Map(names.flatMap((name, index): Array<[string, string]> => {
-        const proof = metricExpression(targetList[index]!.ResTarget.val, scope);
+        const value = targetList[index]!.ResTarget.val;
+        const declared = contract.operations.some((operation) => operation.kind === 'expression' && operation.output === name);
+        if (declared && !expressionMetricContextsCompatible(value, scope)) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
+        const proof = metricExpression(value, scope);
         return proof ? [[name, proof]] : [];
       })),
       metricAggregations: new Map(names.map((name, index) => [name, metricAggregations(targetList[index]!.ResTarget.val, scope)])),
@@ -336,9 +380,47 @@ export async function validateAtomicSql(
   };
 
   const rootSource = validateSelect(root.SelectStmt, { aliases: new Map(), ctes: new Map(), usingColumns: new Set() }, 0, true, true);
+  const windowOperations = contract.operations.filter((operation) => operation.kind === 'window');
+  const windowProofs = rootSource.windowProofs ?? new Map();
+  if (windowProofs.size !== windowOperations.length || windowOperations.some((operation) =>
+    windowProofs.get(operation.output) !== windowOperationKey(operation))) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+  for (const ranking of contract.operations.filter((operation) => operation.kind === 'ranking')) {
+    if (rootSource.classifications?.get(ranking.measureOutput) !== 'AGGREGATE' ||
+        !(rootSource.metricAggregations?.get(ranking.measureOutput)?.size || rootSource.grainProofs?.has(ranking.measureOutput)))
+      fail('SQL_SEMANTIC_RANKING_MISMATCH');
+  }
+  for (const comparison of contract.operations.filter((operation) => operation.kind === 'comparison')) {
+    if (rootSource.comparisonProofs?.get(comparison.output) !== comparisonOperationKey(comparison))
+      fail('SQL_SEMANTIC_COMPARISON_MISMATCH');
+    for (const [periodId, output] of [[comparison.baselinePeriodId, comparison.baselineOutput], [comparison.targetPeriodId, comparison.targetOutput]] as const) {
+      const proofs = rootSource.metricAggregations?.get(output) ?? new Set<string>();
+      if (!proofs.has(`${comparison.operation}:${comparison.measure}:${periodId}`) ||
+          !contract.result.periodOutputs.some((mapping) => mapping.periodId === periodId && mapping.output === output))
+        fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+    }
+  }
+  const sortProof: Array<{ output: string; direction: 'asc' | 'desc' }> = (root.SelectStmt.sortClause ?? []).map((item: unknown) => {
+    const pair = oneNode(item);
+    if (pair?.[0] !== 'SortBy' || pair[1].sortby_nulls !== 'SORTBY_NULLS_DEFAULT') fail('SQL_SEMANTIC_ORDERING_MISMATCH');
+    const ref = oneNode(pair[1].node);
+    const fields = ref?.[0] === 'ColumnRef' ? (ref[1].fields ?? []).map(str) : [];
+    const output = fields.length === 1 ? fields[0] : undefined;
+    const direction = pair[1].sortby_dir === 'SORTBY_DESC' ? 'desc'
+      : ['SORTBY_ASC', 'SORTBY_DEFAULT'].includes(pair[1].sortby_dir) ? 'asc' : undefined;
+    if (!output || !direction) fail('SQL_SEMANTIC_ORDERING_MISMATCH');
+    return { output, direction };
+  });
+  if (sortProof.length !== contract.ordering.length || sortProof.some(({ output, direction }, index) =>
+    contract.ordering[index]?.output !== output || contract.ordering[index]?.direction !== direction))
+    fail('SQL_SEMANTIC_ORDERING_MISMATCH');
   if (usedParams.size !== parameters.length || [...usedParams].some((index) => !usedParams.has(index))) fail('SQL_PARAMETER_COUNT_MISMATCH');
   for (let i = 1; i <= parameters.length; i++) if (!usedParams.has(i)) fail('SQL_PARAMETER_COUNT_MISMATCH');
-  for (const period of requiredPeriods) if (periodScans.get(period.column) !== 1 || periodMatches.get(period.column) !== 1) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+  for (const period of requiredPeriods) {
+    const scans = periodScans.filter(scan => scan.id === period.id && scan.column === period.column);
+    const lineage = (rootSource.periodLineage ?? []).filter(scan => scan.id === period.id && scan.column === period.column);
+    if (scans.length !== 1 || lineage.length !== 1 || lineage[0] !== scans[0] || !lineage[0]?.matched)
+      fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+  }
   const projectedOrigins = new Set([...rootSource.columns.values()].flatMap((origins) => [...origins]));
   for (const measure of requiredMeasures) {
     const separator = measure.lastIndexOf(".");
@@ -350,6 +432,11 @@ export async function validateAtomicSql(
   for (const requirement of requiredAggregations) {
     if (!requiredMeasures.includes(requirement.measure) || !METRIC_AGGREGATIONS.includes(requirement.operation) ||
         !provenAggregations.has(`${requirement.operation}:${requirement.measure}`)) fail('SQL_SEMANTIC_AGGREGATION_MISMATCH');
+  }
+  for (const operation of contract.operations) if (operation.kind === 'count') {
+    const proofs = rootSource.metricAggregations?.get(operation.output) ?? new Set<string>();
+    const expected = operation.distinctMeasure ? `count_distinct:${operation.distinctMeasure}` : 'count:*';
+    if (!proofs.has(expected)) fail('SQL_SEMANTIC_AGGREGATION_MISMATCH');
   }
   const expressionProofs = new Set(rootSource.metricExpressions?.values());
   if (requiredExpressions.length > 8) fail('SQL_SEMANTIC_EXPRESSION_MISMATCH');
@@ -365,6 +452,25 @@ export async function validateAtomicSql(
         ![...(rootSource.grainProofs?.values() ?? [])].some((proof) => grainKey(proof) === grainKey(requirement)))
       fail('SQL_SEMANTIC_GRAIN_MISMATCH');
   }
+  if (matchedContractFilters.size !== contract.filters.length) fail('SQL_SEMANTIC_FILTER_MISMATCH');
+  for (const dimension of contract.dimensions) {
+    const expected = dimension.bucket === 'none' ? dimension.source : `date_trunc:${dimension.bucket}:${dimension.source}`;
+    const outputIdentity = rootSource.temporalDimensions?.get(dimension.output) ?? rootSource.directColumns?.get(dimension.output);
+    if (outputIdentity !== expected || !rootSource.groupDimensions?.has(expected)) fail('SQL_SEMANTIC_DIMENSION_MISMATCH');
+  }
+  if (contract.result.cardinality === 'scalar' && contract.result.groupKeys.length ||
+      contract.result.cardinality === 'grouped' && !contract.result.groupKeys.length)
+    fail('SQL_SEMANTIC_RESULT_GRAIN_MISMATCH');
+  if (contract.result.cardinality === 'scalar' && rootSource.groupDimensions?.size ||
+      contract.result.cardinality === 'grouped' && rootSource.groupDimensions?.size !== contract.result.groupKeys.length)
+    fail('SQL_SEMANTIC_RESULT_GRAIN_MISMATCH');
+  if (contract.result.cardinality === 'top_n' && contract.result.groupKeys.some((key) => {
+    const dimension = contract.dimensions.find(({ output }) => output === key);
+    const identity = dimension && (dimension.bucket === 'none' ? dimension.source : `date_trunc:${dimension.bucket}:${dimension.source}`);
+    return !identity || !rootSource.groupDimensions?.has(identity);
+  })) fail('SQL_SEMANTIC_RESULT_GRAIN_MISMATCH');
+  if (contract.result.groupKeys.some((key) => !contract.dimensions.some((dimension) => dimension.output === key)))
+    fail('SQL_SEMANTIC_RESULT_GRAIN_MISMATCH');
   const targetList = root.SelectStmt.targetList as any[];
   const columns = targetList.map((entry) => {
     const target = entry.ResTarget as Node;
@@ -378,7 +484,20 @@ export async function validateAtomicSql(
       classification: rootSource.classifications?.get(name) ?? 'INTERNAL',
     };
   });
-  return { sql, parameters, columns };
+  if (contract.result.requiredOutputs.length) {
+    const expectedOutputs = contract.result.requiredOutputs.map(({ name }) => name);
+    if (expectedOutputs.length !== columns.length || expectedOutputs.some((name, index) => columns[index]?.name !== name))
+      fail('SQL_SEMANTIC_OUTPUT_MISMATCH');
+    if (contract.result.requiredOutputs.some((output, index) => {
+      const actual = columns[index]!;
+      return output.type === 'number' || output.type === 'integer' ? !['number', 'integer'].includes(actual.type)
+        : output.type === 'date' ? actual.type !== 'string'
+          : actual.type !== output.type;
+    })) fail('SQL_SEMANTIC_OUTPUT_TYPE_MISMATCH');
+  }
+  if (finalResultLimit !== contract.result.limit.rows) fail('SQL_SEMANTIC_RESULT_LIMIT_MISMATCH');
+  if (finalResultLimit === undefined) fail('SQL_RESULT_LIMIT_REQUIRED');
+  return { sql, parameters, limit: finalResultLimit, columns };
 
   function readFrom(value: unknown, scope: Scope, depth: number): Source {
     if (depth > MAX_AST_DEPTH) fail('SQL_AST_DEPTH_EXCEEDED');
@@ -400,8 +519,9 @@ export async function validateAtomicSql(
       const relation = `${node.schemaname ?? ''}.${tableName}`;
       const metadata = schema[relation];
       if (!node.schemaname || !ALLOWED_RELATIONS.has(relation) || !metadata) fail('SQL_RELATION_NOT_ALLOWED', safePath(relation));
-      for (const period of requiredPeriods) if (period.column.startsWith(relation + '.'))
-        periodScans.set(period.column, (periodScans.get(period.column) ?? 0) + 1);
+      const lineage = requiredPeriods.filter(period => period.column.startsWith(relation + '.'))
+        .map(period => ({ id: period.id, column: period.column, matched: false }));
+      periodScans.push(...lineage);
       const columns = new Map(Object.entries(metadata.columns).map(([name]) => [name, new Set([`${relation}.${name}`])]));
       const types = new Map(Object.entries(metadata.columns).map(([name, column]) => [name, {
         type: /date|timestamp/i.test(column.type) ? 'string' : /int|numeric|decimal|real|double/i.test(column.type) ? 'number' : /bool/i.test(column.type) ? 'boolean' : 'string',
@@ -412,11 +532,10 @@ export async function validateAtomicSql(
         if (origin.startsWith(`${relation}.`) && (rule.cardinality === 'one-to-one' || rule.one === relation))
           uniqueColumns.add(origin.slice(relation.length + 1));
       }
-      const source = { columns, types, uniqueColumns, directColumns: new Map([...columns.keys()].map((name) => [name, `${relation}.${name}`])), classifications: new Map([...columns.keys()].map((name) => [name, 'INTERNAL' as const])), relations: new Set([relation]) };
+      const source: Source = { physicalRelation: relation, periodLineage: lineage, columns, types, uniqueColumns, directColumns: new Map([...columns.keys()].map((name) => [name, `${relation}.${name}`])), classifications: new Map([...columns.keys()].map((name) => [name, 'INTERNAL' as const])), relations: new Set([relation]) };
       const alias = String(node.alias?.aliasname ?? tableName);
       if (scope.aliases.has(alias)) fail('SQL_ALIAS_DUPLICATE');
       scope.aliases.set(alias, source);
-      (source as any).relation = relation;
       return source;
     }
     if (kind === 'RangeSubselect') {
@@ -484,6 +603,7 @@ export async function validateAtomicSql(
     };
     for (const period of requiredPeriods) {
       let lower = 0, upper = 0;
+      let matchedScan: PeriodScan | undefined;
       for (const item of conjuncts(value)) {
         if (!expressionOrigins(item, scope).has(period.column)) continue;
         const expr = oneNode(item);
@@ -492,6 +612,10 @@ export async function validateAtomicSql(
         const cast = oneNode(expr[1].rexpr);
         const param = cast?.[0] === 'TypeCast' && typeName(cast[1].typeName) === 'date' ? oneNode(cast[1].arg) : undefined;
         if (!ref || ref.source.directColumns?.get(ref.column) !== period.column || param?.[0] !== 'ParamRef') fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        const scan = ref.source.physicalRelation === period.column.slice(0, period.column.lastIndexOf('.'))
+          ? ref.source.periodLineage?.find(entry => entry.column === period.column) : undefined;
+        if (!scan || (matchedScan && matchedScan !== scan)) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        matchedScan = scan;
         const bound = parameters[Number(param[1].number) - 1];
         const op = operatorName(expr[1]);
         if (op === '>=' && bound === period.start) lower++;
@@ -499,13 +623,185 @@ export async function validateAtomicSql(
         else fail('SQL_SEMANTIC_PERIOD_MISMATCH');
       }
       if (lower || upper) {
-        if (lower !== 1 || upper !== 1 || ![...scope.aliases.values()].some(source => (source as any).relation === period.column.slice(0, period.column.lastIndexOf('.')))) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
-        periodMatches.set(period.column, (periodMatches.get(period.column) ?? 0) + 1);
+        if (lower !== 1 || upper !== 1 || !matchedScan || matchedScan.matched) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        matchedScan.matched = true;
       }
+    }
+  }
+  function periodFilterId(value: unknown, scope: Scope): string | undefined {
+    const node = oneNode(value);
+    const conjuncts = node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args)
+      ? node[1].args : [value];
+    if (conjuncts.length !== 2) return undefined;
+    for (const period of requiredPeriods) {
+      let lower = 0;
+      let upper = 0;
+      let scan: PeriodScan | undefined;
+      let mismatched = false;
+      for (const item of conjuncts) {
+        const expression = oneNode(item);
+        if (expression?.[0] !== 'A_Expr' || expression[1].kind !== 'AEXPR_OP') fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        const ref = directReference(expression[1].lexpr, scope);
+        const cast = oneNode(expression[1].rexpr);
+        const param = cast?.[0] === 'TypeCast' && typeName(cast[1].typeName) === 'date' ? oneNode(cast[1].arg) : undefined;
+        if (!ref || param?.[0] !== 'ParamRef') fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+        if (ref.source.directColumns?.get(ref.column) !== period.column) { mismatched = true; break; }
+        const periodScan = ref.source.periodLineage?.find((entry) => entry.id === period.id && entry.column === period.column);
+        if (!periodScan || scan && scan !== periodScan) { mismatched = true; break; }
+        scan = periodScan;
+        const bound = parameters[Number(param[1].number) - 1];
+        const operator = operatorName(expression[1]);
+        if (operator === '>=' && bound === period.start) lower++;
+        else if (operator === '<' && bound === period.endExclusive) upper++;
+        else { mismatched = true; break; }
+      }
+      if (!mismatched && lower === 1 && upper === 1 && scan) {
+        scan.matched = true;
+        return period.id;
+      }
+    }
+    return undefined;
+  }
+  function verifyContractFilters(value: unknown, scope: Scope): void {
+    if (value === undefined) return;
+    const conjuncts = (item: unknown): unknown[] => {
+      const node = oneNode(item);
+      return node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args)
+        ? node[1].args.flatMap(conjuncts) : [item];
+    };
+    for (const item of conjuncts(value)) {
+      const expr = oneNode(item);
+      if (expr?.[0] !== 'A_Expr') fail('SQL_SEMANTIC_FILTER_UNSUPPORTED');
+      const ref = directReference(expr[1].lexpr, scope);
+      if (!ref) continue;
+      const column = ref.source.directColumns?.get(ref.column);
+      if (requiredPeriods.some((period) => period.column === column)) continue;
+      const parameterValue = (value: unknown): string | undefined => {
+        const cast = oneNode(value);
+        const param = cast?.[0] === 'TypeCast' ? oneNode(cast[1].arg) : cast;
+        if (param?.[0] !== 'ParamRef') return undefined;
+        const bound = parameters[Number(param[1].number) - 1];
+        return typeof bound === 'string' ? bound : undefined;
+      };
+      const kind = expr[1].kind;
+      let index = -1;
+      if (kind === 'AEXPR_OP') {
+        const value = parameterValue(expr[1].rexpr);
+        if (value === undefined) fail('SQL_SEMANTIC_FILTER_MISMATCH');
+        const operator = operatorName(expr[1]);
+        index = contract.filters.findIndex((filter, filterIndex) => !matchedContractFilters.has(filterIndex) &&
+          filter.column === column && 'value' in filter && filter.operator === operator && filter.value === value);
+      } else if (kind === 'AEXPR_IN' && operatorName(expr[1]) === '=') {
+        const list = oneNode(expr[1].rexpr);
+        const values = list?.[0] === 'List' && Array.isArray(list[1].items) ? list[1].items.map(parameterValue) : [];
+        if (!values.length || values.some((value: string | undefined) => value === undefined)) fail('SQL_SEMANTIC_FILTER_MISMATCH');
+        index = contract.filters.findIndex((filter, filterIndex) => !matchedContractFilters.has(filterIndex) &&
+          filter.column === column && filter.operator === 'in' && JSON.stringify(filter.values) === JSON.stringify(values));
+      } else if (kind === 'AEXPR_BETWEEN') {
+        const list = oneNode(expr[1].rexpr);
+        const values = list?.[0] === 'List' && Array.isArray(list[1].items) ? list[1].items.map(parameterValue) : [];
+        if (values.length !== 2 || values.some((value: string | undefined) => value === undefined)) fail('SQL_SEMANTIC_FILTER_MISMATCH');
+        index = contract.filters.findIndex((filter, filterIndex) => !matchedContractFilters.has(filterIndex) &&
+          filter.column === column && filter.operator === 'between' && filter.lower === values[0] && filter.upper === values[1]);
+      } else fail('SQL_SEMANTIC_FILTER_UNSUPPORTED');
+      if (index < 0) fail('SQL_SEMANTIC_FILTER_MISMATCH');
+      matchedContractFilters.add(index);
     }
   }
   function grainKey(proof: MetricGrain): string {
     return JSON.stringify([proof.measure, proof.stages.map(stage => [stage.operation, [...stage.dimensions].sort()])]);
+  }
+  function windowOperationKey(operation: Extract<AtomicSqlSemanticContract['operations'][number], { kind: 'window' }>): string {
+    return JSON.stringify([operation.function, operation.operand, operation.partitionBy, operation.orderBy, operation.frame, operation.adjacency]);
+  }
+  function comparisonOperationKey(
+    operation: Extract<AtomicSqlSemanticContract['operations'][number], { kind: 'comparison' }>,
+  ): string {
+    return JSON.stringify([operation.calculation, operation.targetOutput, operation.baselineOutput]);
+  }
+  function comparisonProof(value: unknown, scope: Scope): string | undefined {
+    const ref = directReference(value, scope);
+    if (ref) return ref.source.comparisonProofs?.get(ref.column);
+    const current = oneNode(value);
+    if (current?.[0] !== 'A_Expr' || current[1].kind !== 'AEXPR_OP') return undefined;
+    const referenceName = (input: unknown) => {
+      let value = input;
+      let item = oneNode(value);
+      while (item?.[0] === 'TypeCast') { value = item[1].arg; item = oneNode(value); }
+      return directReference(value, scope)?.column;
+    };
+    const operation = operatorName(current[1]);
+    const comparisons = contract.operations.filter((item) => item.kind === 'comparison');
+    if (operation === '-') {
+      const left = referenceName(current[1].lexpr);
+      const right = referenceName(current[1].rexpr);
+      const comparison = comparisons.find((item) => item.calculation === 'absolute_difference');
+      if (!comparison) return undefined;
+      return left === comparison.targetOutput && right === comparison.baselineOutput
+        ? comparisonOperationKey(comparison) : undefined;
+    }
+    if (operation !== '*') return undefined;
+    const sides = [current[1].lexpr, current[1].rexpr];
+    const ratioSide = sides.find((side) => !numericParameter(side, '100'));
+    if (!ratioSide || !sides.some((side) => numericParameter(side, '100'))) return undefined;
+    const ratio = oneNode(ratioSide);
+    if (ratio?.[0] !== 'A_Expr' || operatorName(ratio[1]) !== '/') return undefined;
+    let difference = oneNode(ratio[1].lexpr);
+    while (difference?.[0] === 'TypeCast') difference = oneNode(difference[1].arg);
+    const zeroGuard = oneNode(ratio[1].rexpr);
+    if (difference?.[0] !== 'A_Expr' || operatorName(difference[1]) !== '-' ||
+        zeroGuard?.[0] !== 'A_Expr' || zeroGuard[1].kind !== 'AEXPR_NULLIF' || !numericParameter(zeroGuard[1].rexpr, '0')) return undefined;
+    const comparison = comparisons.find((item) => item.calculation === 'percentage_change');
+    if (!comparison) return undefined;
+    const actualTarget = referenceName(difference[1].lexpr);
+    const actualBaseline = referenceName(difference[1].rexpr);
+    const guardedBaseline = referenceName(zeroGuard[1].lexpr);
+    return actualTarget === comparison.targetOutput && actualBaseline === comparison.baselineOutput && guardedBaseline === comparison.baselineOutput
+      ? comparisonOperationKey(comparison) : undefined;
+  }
+  function windowProof(value: unknown, scope: Scope): string | undefined {
+    const ref = directReference(value, scope);
+    if (ref) return ref.source.windowProofs?.get(ref.column);
+    const call = oneNode(value);
+    if (call?.[0] !== 'FuncCall' || !call[1].over) return undefined;
+    const node = call[1];
+    const fn = functionName(node);
+    const allowed = ['lag', 'lead', 'rank', 'dense_rank', 'row_number', 'sum', 'avg', 'count'];
+    if (!allowed.includes(fn) || node.agg_distinct || node.agg_filter || node.agg_order || node.agg_within_group ||
+        node.agg_star || !record(node.over)) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+    const noOperand = ['rank', 'dense_rank', 'row_number'].includes(fn);
+    if ((noOperand && node.args?.length) || (!noOperand && node.args?.length !== 1)) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+    const operandRef = noOperand ? undefined : directReference(node.args[0], scope);
+    if (!noOperand && !operandRef) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+    if (['sum', 'avg', 'count'].includes(fn)) {
+      const grain = operandRef?.source.grainProofs?.get(operandRef.column);
+      if (!grain || !contract.operations.some((operation) => operation.kind === 'aggregate' &&
+        grainKey({ measure: operation.measure, stages: operation.stages }) === grainKey(grain)))
+        fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+    }
+    const partitionBy = (node.over.partitionClause ?? []).map((item: unknown) => {
+      const partition = directReference(item, scope);
+      if (!partition) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+      return partition.column;
+    });
+    const orderBy = (node.over.orderClause ?? []).map((item: unknown) => {
+      const sort = oneNode(item);
+      if (sort?.[0] !== 'SortBy' || sort[1].sortby_nulls !== 'SORTBY_NULLS_DEFAULT') fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+      const order = directReference(sort[1].node, scope);
+      const direction = sort[1].sortby_dir === 'SORTBY_DESC' ? 'desc'
+        : ['SORTBY_ASC', 'SORTBY_DEFAULT'].includes(sort[1].sortby_dir) ? 'asc' : undefined;
+      if (!order || !direction) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+      return { dimension: order.column, direction };
+    });
+    const frame = node.over.frameOptions === 1058 ? 'default'
+      : node.over.frameOptions === 1077 ? 'running'
+        : node.over.frameOptions === 309 ? 'whole_partition' : undefined;
+    if (!frame) fail('SQL_SEMANTIC_WINDOW_MISMATCH');
+    const proof = {
+      function: fn, operand: operandRef?.column ?? null, partitionBy,
+      orderBy, frame, adjacency: 'none',
+    };
+    return JSON.stringify([proof.function, proof.operand, proof.partitionBy, proof.orderBy, proof.frame, proof.adjacency]);
   }
   function dimensionKey(value: unknown, scope: Scope): string | undefined {
     const ref = directReference(value, scope);
@@ -643,6 +939,29 @@ export async function validateAtomicSql(
     return left && rhs ? JSON.stringify([operator, left, rhs]) : undefined;
   }
 
+  function expressionMetricContextsCompatible(value: unknown, scope: Scope): boolean {
+    const metricRefs: Array<{ source: Source; grain?: MetricGrain }> = [];
+    let aggregateLeaf = false;
+    const visit = (item: unknown) => {
+      const current = oneNode(item);
+      if (current?.[0] === 'ColumnRef') {
+        const ref = directReference(item, scope);
+        if (ref?.source.metricExpressions?.has(ref.column))
+          metricRefs.push({ source: ref.source, grain: ref.source.grainProofs?.get(ref.column) });
+        return;
+      }
+      if (current?.[0] === 'FuncCall' && METRIC_AGGREGATIONS.some((operation) => operation === functionName(current[1])) && !current[1].over)
+        aggregateLeaf = true;
+      if (Array.isArray(item)) item.forEach(visit);
+      else if (record(item)) Object.values(current ? current[1] : item).forEach(visit);
+    };
+    visit(value);
+    if (aggregateLeaf && metricRefs.length || new Set(metricRefs.map(({ source }) => source)).size > 1) return false;
+    if (metricRefs.length > 1 && metricRefs.some(({ grain }) => !grain)) return false;
+    const grains = new Set(metricRefs.map(({ grain }) => grain ? grainKey(grain) : 'unaggregated'));
+    return grains.size <= 1;
+  }
+
   // Conservative proof: only direct aggregate operands, propagated through direct projections.
   // Do not infer an operation from a filter, CASE condition, or unrelated expression.
   function metricAggregations(value: unknown, scope: Scope): Set<string> {
@@ -652,10 +971,22 @@ export async function validateAtomicSql(
     if (current?.[0] !== 'FuncCall') return new Set();
     const node = current[1];
     const operation = functionName(node);
-    if (!METRIC_AGGREGATIONS.some((name) => name === operation) || node.agg_distinct || node.agg_filter || node.over || node.args?.length !== 1) return new Set();
+    const periodId = node.agg_filter ? periodFilterId(node.agg_filter, scope) : undefined;
+    if (node.agg_filter && !periodId) fail('SQL_SEMANTIC_PERIOD_MISMATCH');
+    const periodSuffix = periodId ? `:${periodId}` : '';
+    if (operation === 'count' && !node.over && !node.agg_order && !node.agg_within_group) {
+      if (node.agg_star && !node.agg_distinct && (!node.args || node.args.length === 0)) return new Set([`count:*${periodSuffix}`]);
+      if (node.agg_distinct && node.args?.length === 1) {
+        const operand = directReference(node.args[0], scope);
+        const origin = operand?.source.directColumns?.get(operand.column);
+        return origin ? new Set([`count_distinct:${origin}${periodSuffix}`]) : new Set();
+      }
+      return new Set();
+    }
+    if (!METRIC_AGGREGATIONS.some((name) => name === operation) || node.agg_distinct || node.over || node.args?.length !== 1) return new Set();
     const operand = directReference(node.args[0], scope);
     const origin = operand?.source.directColumns?.get(operand.column);
-    return origin ? new Set([`${operation}:${origin}`]) : new Set();
+    return origin ? new Set([`${operation}:${origin}${periodSuffix}`]) : new Set();
   }
 
   function expressionOrigins(value: unknown, scope: Scope, outputAliases = new Set<string>()): Set<string> {
@@ -682,7 +1013,10 @@ export async function validateAtomicSql(
   }
 
   function expressionClassification(value: unknown, scope: Scope): 'INTERNAL' | 'AGGREGATE' {
-    if (containsAggregate(value)) return 'AGGREGATE';
+    if (containsAggregate(value) || [...expressionOrigins(value, scope)].some((origin) => {
+      const dot = origin.lastIndexOf('.');
+      return schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)]?.classification === 'AGGREGATE';
+    })) return 'AGGREGATE';
     const current = oneNode(value);
     if (current?.[0] === 'ColumnRef') {
       const fields = (current[1].fields ?? []).map(str).filter(Boolean) as string[];
@@ -707,7 +1041,8 @@ export async function validateAtomicSql(
         const dot = origin.lastIndexOf('.');
         const rawType = schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)]?.type.toLowerCase() ?? '';
         if (/date|timestamp/.test(rawType)) return { type: 'string', format: 'date-time' };
-        if (/int|numeric|decimal|real|double/.test(rawType)) return { type: 'number' };
+        if (/int/.test(rawType)) return { type: 'integer' };
+        if (/numeric|decimal|real|double/.test(rawType)) return { type: 'number' };
         if (/bool/.test(rawType)) return { type: 'boolean' };
       }
     }
@@ -716,7 +1051,8 @@ export async function validateAtomicSql(
       return type === 'date' || type.startsWith('timestamp') || type === 'timestamptz'
         ? { type: 'string', format: 'date-time' }
         : type === 'boolean' ? { type: 'boolean' }
-          : /int|numeric|real|double|smallint|bigint/.test(type) ? { type: 'number' }
+          : /int|smallint|bigint/.test(type) ? { type: 'integer' }
+            : /numeric|real|double/.test(type) ? { type: 'number' }
             : { type: 'string' };
     }
     if (kind === 'FuncCall') {
@@ -868,12 +1204,12 @@ export async function validateAtomicSql(
       const parsedValue = typeof rawValue === 'string' && /^\d+$/.test(rawValue) ? Number(rawValue) : NaN;
       if (!Number.isInteger(index) || index < 1 || index > values.length || !Number.isInteger(parsedValue) || parsedValue < (allowZero ? 0 : 1) || parsedValue > max) fail('SQL_RESULT_LIMIT_INVALID', path);
       references.add(index);
-      return;
+      return parsedValue;
     }
     if (current?.[0] === 'A_Const') {
       const raw = current[1].ival?.ival ?? current[1].fval?.fval;
       if (!Number.isInteger(Number(raw)) || Number(raw) < (allowZero ? 0 : 1) || Number(raw) > max) fail('SQL_RESULT_LIMIT_INVALID', path);
-      return;
+      return Number(raw);
     }
     fail('SQL_RESULT_LIMIT_INVALID', path);
   }

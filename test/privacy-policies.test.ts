@@ -4,6 +4,7 @@ import { effectivePrivacyAction, parsePrivacyPolicyConfig } from '../src/privacy
 import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
 import { invalidatePrivacyPolicyCache, loadPrivacyPolicyConfig } from '../src/privacy/privacy-policies.js';
 import { LlmAdminController } from '../src/llm-admin/llm-admin.controller.js';
+import { LlmAdminService } from '../src/llm-admin/llm-admin.service.js';
 import { INSTALLATION_OWNER_ONLY } from '../src/auth/installation-owner.decorator.js';
 import { createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
 import { resolveProviderTrust } from '../src/privacy/privacy-policies.js';
@@ -68,6 +69,13 @@ test('privacy policy selectors match tenant, source, classification, and provide
   );
 });
 
+test('existing privacy settings default to the prior masking and restoration behavior', () => {
+  const config = parsePrivacyPolicyConfig({ rules: [], sensitiveTerms: ['synthetic-term'] });
+  assert.equal(config.maskingEnabled, true);
+  assert.equal(config.unmaskingEnabled, true);
+  assert.deepEqual(config.sensitiveTerms, ['synthetic-term']);
+});
+
 test('mandatory baseline prevents external rules from allowing secrets, restricted, and unknown values', () => {
   const rules = parsePrivacyPolicyConfig({
     rules: ['SECRET', 'RESTRICTED', 'UNKNOWN'].map((classification, index) => ({
@@ -105,6 +113,30 @@ test('runtime policy changes are picked up after cache invalidation without a re
   assert.deepEqual((await loadPrivacyPolicyConfig(prisma)).sensitiveTerms, ['synthetic-two']);
 });
 
+test('privacy control changes persist in the existing policy setting', async () => {
+  let storedValue: string | undefined;
+  const prisma = {
+    runtimeSetting: {
+      findUnique: async () => storedValue ? { value: storedValue } : null,
+      upsert: async ({ create, update }: any) => {
+        storedValue = storedValue ? update.value : create.value;
+      },
+    },
+    runtimeSettingAudit: { create: async () => undefined },
+    $transaction: async (writes: Promise<unknown>[]) => Promise.all(writes),
+  } as any;
+  const service = new LlmAdminService(prisma);
+  service.privacyConfiguration = async () => parsePrivacyPolicyConfig(JSON.parse(storedValue!)) as any;
+  invalidatePrivacyPolicyCache();
+  await service.updatePrivacyControls({ maskingEnabled: false, unmaskingEnabled: true }, 'user-1');
+  assert.deepEqual(JSON.parse(storedValue!), {
+    rules: [],
+    sensitiveTerms: [],
+    maskingEnabled: false,
+    unmaskingEnabled: true,
+  });
+});
+
 test('privacy administration and document classification routes require installation-owner authorization', () => {
   for (const name of [
     'privacy',
@@ -112,6 +144,7 @@ test('privacy administration and document classification routes require installa
     'updatePrivacyPolicy',
     'disablePrivacyPolicy',
     'updatePrivacyTerms',
+    'updatePrivacyControls',
   ])
     assert.equal(
       Reflect.getMetadata(INSTALLATION_OWNER_ONLY, (LlmAdminController.prototype as any)[name]),

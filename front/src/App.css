@@ -5668,6 +5668,11 @@ html[data-theme="dark"] ::selection {
 .ocr-model-control { display: grid; grid-template-columns: minmax(0, 1fr) 38px; gap: 7px; }
 .ocr-model-control .button { display: grid; width: 38px; min-height: 38px; padding: 0; place-items: center; }
 .ocr-setting-field small { color: var(--muted); font-size: 9px; font-weight: 450; line-height: 1.45; }
+.privacy-control-toggle { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); cursor: pointer; }
+.privacy-control-toggle > input { flex: none; margin-top: 3px; accent-color: var(--primary); }
+.privacy-control-toggle > span { display: grid; gap: 5px; }
+.privacy-control-toggle b { color: var(--foreground); font-size: 11px; }
+.privacy-control-toggle small { color: var(--muted); font-size: 9px; font-weight: 450; line-height: 1.45; }
 
 .agent-capabilities-panel { display: grid; gap: 18px; }
 .agent-capabilities-heading { display: flex; align-items: center; gap: 13px; }

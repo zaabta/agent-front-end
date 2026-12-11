@@ -713,6 +713,16 @@ export const api = {
     );
     return privacyConfigurationSchema.parse(data);
   },
+  async updatePrivacyControls(
+    controls: Pick<PrivacyConfiguration, "maskingEnabled" | "unmaskingEnabled">,
+    tenantId?: string,
+  ) {
+    requireBase();
+    const { data } = await http.put("/api/admin/llm/privacy/controls", controls, {
+      params: tenantId ? { tenantId } : {},
+    });
+    return privacyConfigurationSchema.parse(data);
+  },
   async privacyDocumentClassifications(
     page = 1,
     limit = 500,

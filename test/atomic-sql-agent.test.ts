@@ -5,13 +5,25 @@ import { ATOMIC_SQL_SCHEMA } from '../src/agent/semantic/atomic-sql-business-con
 import { runAtomicSqlQuestion } from '../src/agent/semantic/atomic-sql-agent.js';
 import { getApprovedSqlRelationships } from '../src/agent/semantic/sql-query-validator.js';
 
+function contractFor(measure: string | null, output: string, outputType: 'number' | 'integer' = 'number') {
+  return {
+    intentEvidence: 'model_proposed',
+    measures: measure ? [measure] : [],
+    operations: measure
+      ? [{ kind: 'aggregate', measure, operation: 'sum', stages: [] }]
+      : [{ kind: 'count', output, distinctMeasure: null }],
+    dimensions: [], filters: [], periods: [], ordering: [],
+    result: { cardinality: 'scalar', groupKeys: [], requiredOutputs: [{ name: output, type: outputType, nullable: true }], emptyRows: 'valid', periodOutputs: [], limit: { rows: 1, intent: 'scalar' } },
+  };
+}
+
 test('repeated SQL candidates are rejected before a duplicate database execution', async () => {
   let queryCalls = 0;
   let executions = 0;
   let llmCalls = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.requiredMeasures) return { parsed: { requiredMeasures: ['public.fm_monthly_records.total_fm_hours'] } };
+      if (schema.shape?.contract) return { parsed: { contract: contractFor('public.fm_monthly_records.total_fm_hours', 'hours') } };
       queryCalls++;
       return { parsed: {
         sql: 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f LIMIT 1',
@@ -50,15 +62,19 @@ test('repairs deterministic SQL validation failures without forwarding parameter
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
       seenPrompts.push(JSON.stringify(messages));
-      if (schema.shape?.requiredMeasures) return { parsed: {
-        requiredMeasures: ['public.fm_monthly_records.total_fm_hours'],
-        requiredAggregations: [{ measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }],
-        requiredExpressions: [{
+      if (schema.shape?.contract) return { parsed: { contract: {
+        ...contractFor('public.fm_monthly_records.total_fm_hours', 'hours'),
+        operations: [
+          { kind: 'aggregate', measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum', stages: [] },
+          { kind: 'expression', output: 'share', expression: {
           operator: '*',
           left: { operator: '/', left: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }, right: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' } },
           right: { constant: '100' },
-        }],
-      } };
+          } },
+        ],
+        result: { ...contractFor('public.fm_monthly_records.total_fm_hours', 'share').result,
+          requiredOutputs: [{ name: 'share', type: 'number', nullable: true }] },
+      } } };
       generatedQueries++;
       return { parsed: generatedQueries === 1 ? {
         sql: 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f WHERE f.year = $1::integer LIMIT 1',
@@ -73,11 +89,11 @@ test('repairs deterministic SQL validation failures without forwarding parameter
     service: {
       getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
       getRelationships: () => getApprovedSqlRelationships(),
-      execute: async (_sql: string, _parameters: unknown[], _signal: AbortSignal, _measures: string[], aggregations: unknown, expressions: unknown) => {
+      execute: async (_sql: string, _parameters: unknown[], receivedContract: { operations: Array<{ kind: string; operation?: string; expression?: unknown }> }) => {
         executions++;
         if (executions === 1) throw Object.assign(new Error('SQL_LITERAL_OR_STAR_NOT_ALLOWED'), { code: 'SQL_LITERAL_OR_STAR_NOT_ALLOWED' });
-        validatedAggregations = aggregations;
-        validatedExpressions = expressions;
+        validatedAggregations = receivedContract.operations.filter(({ kind }) => kind === 'aggregate').map(({ kind: _kind, ...operation }) => operation);
+        validatedExpressions = receivedContract.operations.filter(({ kind }) => kind === 'expression').map(({ expression }) => expression);
         return { columns: [{ name: 'hours', type: 'number' }], rows: [{ hours: '42.5' }], rowCount: 1 };
       },
     } as any,
@@ -91,7 +107,7 @@ test('repairs deterministic SQL validation failures without forwarding parameter
   assert.equal(result.generationAttempts, 2);
   assert.equal(generatedQueries, 2);
   assert.equal(executions, 2);
-  assert.deepEqual(validatedAggregations, [{ measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }]);
+  assert.deepEqual(validatedAggregations, [{ measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum', stages: [] }]);
   assert.deepEqual(validatedExpressions, [{
     operator: '*',
     left: { operator: '/', left: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' }, right: { measure: 'public.fm_monthly_records.total_fm_hours', operation: 'sum' } },
@@ -106,7 +122,7 @@ test('does not retry non-SQL execution failures', async () => {
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.requiredMeasures) return { parsed: { requiredMeasures: [] } };
+      if (schema.shape?.contract) return { parsed: { contract: contractFor(null, 'reports', 'integer') } };
       queryCalls++;
       return { parsed: { sql: 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),

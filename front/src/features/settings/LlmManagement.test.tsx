@@ -17,6 +17,8 @@ const { apiMocks, authState } = vi.hoisted(() => ({
     llmRoleConfigurations: vi.fn(),
     llmRuntimeSettings: vi.fn(),
     llmOcrModels: vi.fn(),
+    privacyConfiguration: vi.fn(),
+    updatePrivacyControls: vi.fn(),
     updateLlmRuntimeSettings: vi.fn(),
     llmUsageSummary: vi.fn(),
     llmUsageDaily: vi.fn(),
@@ -90,6 +92,15 @@ const extractionSettings = {
   },
   secrets: {},
 };
+let privacyConfiguration = {
+  classifications: [],
+  actions: [],
+  rules: [],
+  sensitiveTerms: [],
+  maskingEnabled: true,
+  unmaskingEnabled: true,
+  providerTrust: { trusted: true, externalProviders: [] },
+};
 let roleSelection = {
   router: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
   planner: { provider: "ollama", modelId: "qwen3:8b", source: "shared" },
@@ -117,6 +128,15 @@ function chooseMenuOption(label: string, option: RegExp) {
 beforeEach(() => {
   vi.clearAllMocks();
   authState.value = baseAuth("SUPER_ADMIN");
+  privacyConfiguration = {
+    classifications: [],
+    actions: [],
+    rules: [],
+    sensitiveTerms: [],
+    maskingEnabled: true,
+    unmaskingEnabled: true,
+    providerTrust: { trusted: true, externalProviders: [] },
+  };
   apiMocks.llmProviders.mockResolvedValue([
     { id: "ollama", configured: true, baseUrl: "http://127.0.0.1:11434" },
     { id: "google", configured: false },
@@ -132,6 +152,11 @@ beforeEach(() => {
   apiMocks.llmRoleConfigurations.mockImplementation(async () => roleSelection);
   apiMocks.llmRuntimeSettings.mockResolvedValue(extractionSettings);
   apiMocks.llmOcrModels.mockResolvedValue(["glm-ocr:latest", "vision-doc:4b"]);
+  apiMocks.privacyConfiguration.mockImplementation(async () => privacyConfiguration);
+  apiMocks.updatePrivacyControls.mockImplementation(async (controls: Partial<typeof privacyConfiguration>) => {
+    privacyConfiguration = { ...privacyConfiguration, ...controls };
+    return privacyConfiguration;
+  });
   apiMocks.updateLlmRuntimeSettings.mockResolvedValue(extractionSettings);
   apiMocks.llmUsageSummary.mockResolvedValue(usage);
   apiMocks.llmUsageDaily.mockResolvedValue({
@@ -193,6 +218,24 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("LLM settings", () => {
+  it("saves masking and unmasking as independent privacy controls", async () => {
+    renderFeature();
+    const masking = await screen.findByRole("checkbox", { name: /Use reversible masking/ });
+    fireEvent.click(masking);
+    await waitFor(() => expect(apiMocks.updatePrivacyControls).toHaveBeenLastCalledWith({
+      maskingEnabled: false,
+      unmaskingEnabled: true,
+    }));
+    await waitFor(() => expect(masking).not.toBeDisabled());
+
+    const unmasking = screen.getByRole("checkbox", { name: /Restore authorized values/ });
+    fireEvent.click(unmasking);
+    await waitFor(() => expect(apiMocks.updatePrivacyControls).toHaveBeenLastCalledWith({
+      maskingEnabled: false,
+      unmaskingEnabled: false,
+    }));
+  });
+
   it("runs an isolated semantic-only capability test", async () => {
     renderFeature();
     fireEvent.change(await screen.findByLabelText("Test question"), { target: { value: "Toplam kaç günlük raporumuz var?" } });

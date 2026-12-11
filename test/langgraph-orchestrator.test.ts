@@ -1307,10 +1307,22 @@ test('Agent selects SQL analytics and delivers the database result to Answer Pro
   let executionCalls = 0;
   const planner: PlannerModel = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: any[]) => {
-      if (schema.shape?.requiredMeasures) return { parsed: { requiredMeasures: [] } };
-      sqlGenerationPrompt = JSON.stringify(messages);
-      assert.ok(schema.shape?.sql);
-      return { parsed: { sql: 'SELECT count(*) AS report_count FROM report_assistant.reports LIMIT 1', parameters: [] } };
+      if (schema.shape?.contract) {
+        assert.ok(schema.shape?.contract);
+        return { parsed: { contract: {
+          intentEvidence: 'model_proposed', measures: [],
+          operations: [{ kind: 'count', output: 'report_count', distinctMeasure: null }],
+          dimensions: [], filters: [], periods: [], ordering: [],
+          result: { cardinality: 'scalar', groupKeys: [], requiredOutputs: [
+            { name: 'report_count', type: 'integer', nullable: false },
+          ], emptyRows: 'valid', periodOutputs: [], limit: { rows: 1, intent: 'scalar' } },
+        } } };
+      }
+      if (schema.shape?.sql) {
+        sqlGenerationPrompt = JSON.stringify(messages);
+        return { parsed: { sql: 'SELECT count(*) AS report_count FROM report_assistant.reports LIMIT 1', parameters: [] } };
+      }
+      return { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } } };
     } }),
   };
   const models = {
@@ -1335,7 +1347,8 @@ test('Agent selects SQL analytics and delivers the database result to Answer Pro
       executionCalls++;
       assert.match(sql, /report_assistant\.reports/);
       return { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }],
-        rows: [{ report_count: '200000' }], rowCount: 1 };
+        rows: [{ report_count: '200000' }], rowCount: 1,
+        resultVerification: { status: 'valid', contractSatisfied: true, completeness: 'complete', answerVerification: 'unverified', empty: false, possibleTruncation: false, rowLimit: 1 } };
     } } as any,
     capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
   });
@@ -1344,10 +1357,11 @@ test('Agent selects SQL analytics and delivers the database result to Answer Pro
   assert.equal(executionCalls, 1);
   assert.match(sqlGenerationPrompt, /Do not use generate_series/);
   assert.match(sqlGenerationPrompt, /If a requested calculation cannot be expressed safely/);
-  assert.equal(answerPrompt, '');
+  assert.notEqual(answerPrompt, '');
+  assert.match(answerPrompt, /natural-language intent was not independently verified/);
   assert.doesNotMatch(answerPrompt, /200000/);
   assert.deepEqual(result.toolsCalled, ['sql_analytics']);
-  assert.match(result.answer, /200[.,]000/u);
+  assert.equal(result.answer, 'The report count is 200000.');
 });
 
 test('answer from partial workspace evidence cannot have a successful outcome', async () => {
@@ -1576,7 +1590,11 @@ test('custom tool missing required fields returns a clarification and durable pe
     withStructuredOutput: () => ({
       invoke: async () => {
         plannerCalls++;
-        return { parsed: { operation: 'clarify', reply: 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?' } };
+        return { parsed: {
+          operation: 'clarify',
+          reply: 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?',
+          missingFields: ['year', 'month'],
+        } };
       },
     }),
   };
@@ -1616,10 +1634,53 @@ test('custom tool missing required fields returns a clarification and durable pe
   assert.equal(executions, 0);
   assert.equal(result.outcome, 'clarification');
   assert.deepEqual(result.pendingToolCall?.missingFields, ['year', 'month']);
-  assert.equal(result.pendingToolCall?.toolId, toolId);
+  assert.equal(result.pendingToolCall?.kind, 'intent');
+  assert.equal(result.pendingToolCall?.toolId, 'intent_clarification');
+  assert.equal(result.pendingToolCall?.intent, 'En fazla fazla mesai yapılan departman hangisi?');
   assert.ok(events.some((event) => event.name === 'clarification_required'));
   assert.equal(result.answer, 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?');
   assert.equal(events.find((event) => event.name === 'clarification_required')?.data.question, result.answer);
+});
+
+test('intent clarification resumes retrieval with the resolved request, not only the latest reply', async () => {
+  let searchQuery = '';
+  const graph = createLangGraphOrchestrator({
+    typegraph: typegraphFixture({
+      searchDocuments: async (query: string) => {
+        searchQuery = query;
+        return { hits: [] };
+      },
+    }),
+    resolveDocumentClassifications: resolveInternalDocuments,
+    principal,
+    runtime,
+    models: models(
+      {
+        operation: 'retrieve',
+        pendingDisposition: 'resume',
+        resolvedRequest: 'Find the highest overtime department in November 2026.',
+      },
+      { claims: [] },
+      undefined,
+      undefined,
+      'workspace',
+    ),
+  });
+  const result = await graph.invoke({
+    message: 'November 2026',
+    history: [{ role: 'assistant', content: 'Which month?' }],
+    pendingToolCall: {
+      kind: 'intent',
+      toolId: 'intent_clarification',
+      args: {},
+      missingFields: ['period'],
+      intent: 'Find the highest overtime department.',
+      attempts: 1,
+    },
+    signal: new AbortController().signal,
+  });
+  assert.equal(searchQuery, 'Find the highest overtime department in November 2026.');
+  assert.equal(result.pendingToolCall, null);
 });
 
 test('a follow-up fills pending arguments, revalidates, and completes the same custom tool', async () => {

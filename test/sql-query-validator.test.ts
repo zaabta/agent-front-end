@@ -1,6 +1,115 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { describeAtomicSqlStructure, getApprovedSqlRelationships, getAtomicSqlCapabilities, validateAtomicSql, type MetricAggregation, type SqlSchema } from '../src/agent/semantic/sql-query-validator.js';
+import { parse } from 'libpg-query';
+import { describeAtomicSqlStructure, getApprovedSqlRelationships, getAtomicSqlCapabilities, validateAtomicSql as validateAtomicSqlContract, type MetricAggregation, type SqlSchema } from '../src/agent/semantic/sql-query-validator.js';
+import type { AtomicSqlSemanticContract, MetricExpression, MetricGrain } from '../src/agent/semantic/atomic-sql-semantic-contract.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function stringNode(value: unknown): string | undefined {
+  return isRecord(value) && isRecord(value.String) && typeof value.String.sval === 'string' ? value.String.sval : undefined;
+}
+function isFilterOperator(value: string): value is '=' | '<>' | '>' | '>=' | '<' | '<=' {
+  return ['=', '<>', '>', '>=', '<', '<='].includes(value);
+}
+
+async function validateAtomicSql(
+  sql: string,
+  parameters: Array<string | null>,
+  schema: SqlSchema,
+  measures: string[] = [],
+  relationships = getApprovedSqlRelationships(),
+  aggregations: readonly MetricAggregation[] = [],
+  expressions: readonly MetricExpression[] = [],
+  grains: readonly MetricGrain[] = [],
+  periods: readonly { column: string; start: string; endExclusive: string }[] = [],
+  overrides: Partial<Pick<AtomicSqlSemanticContract, 'operations' | 'dimensions' | 'filters' | 'periods' | 'ordering' | 'result'>> = {},
+) {
+  let names: string[] = [];
+  let limit = 100;
+  const relations = new Map<string, string>();
+  const rawFilters: Array<{ alias: string; column: string; operator: string; value: string }> = [];
+  try {
+    const parsed: unknown = await parse(sql);
+    const statement = isRecord(parsed) && Array.isArray(parsed.stmts) ? parsed.stmts[0] : undefined;
+    const body = isRecord(statement) && isRecord(statement.stmt) ? statement.stmt : undefined;
+    const select = body && isRecord(body.SelectStmt) ? body.SelectStmt : undefined;
+    const targets = select && Array.isArray(select.targetList) ? select.targetList : [];
+    names = targets.flatMap((target) => isRecord(target) && isRecord(target.ResTarget) && typeof target.ResTarget.name === 'string'
+      ? [target.ResTarget.name] : []);
+    const limitNode = select && isRecord(select.limitCount) ? select.limitCount : undefined;
+    const limitConst = limitNode && isRecord(limitNode.A_Const) ? limitNode.A_Const : undefined;
+    const integerNode = limitConst && isRecord(limitConst.ival) ? limitConst.ival : undefined;
+    if (integerNode && typeof integerNode.ival === 'number') limit = integerNode.ival;
+    else {
+      const cast = limitNode && isRecord(limitNode.TypeCast) ? limitNode.TypeCast : undefined;
+      const argument = cast && isRecord(cast.arg) ? cast.arg : limitNode;
+      const param = argument && isRecord(argument.ParamRef) ? argument.ParamRef : undefined;
+      if (param && typeof param.number === 'number') limit = Number(parameters[param.number - 1]);
+    }
+    const walk = (value: unknown, visit: (node: Record<string, unknown>) => void) => {
+      if (Array.isArray(value)) { value.forEach((child) => walk(child, visit)); return; }
+      if (!isRecord(value)) return;
+      visit(value);
+      Object.values(value).forEach((child) => walk(child, visit));
+    };
+    walk(parsed, (node) => {
+      const range = isRecord(node.RangeVar) ? node.RangeVar : undefined;
+      if (range && typeof range.relname === 'string' && typeof range.schemaname === 'string') {
+        const alias = isRecord(range.alias) && typeof range.alias.aliasname === 'string' ? range.alias.aliasname : range.relname;
+        relations.set(alias, `${range.schemaname}.${range.relname}`);
+      }
+    });
+    walk(parsed, (node) => {
+      const expression = isRecord(node.A_Expr) ? node.A_Expr : undefined;
+      const columnRef = expression && isRecord(expression.lexpr) && isRecord(expression.lexpr.ColumnRef) ? expression.lexpr.ColumnRef : undefined;
+      const fields = columnRef && Array.isArray(columnRef.fields) ? columnRef.fields.map(stringNode).filter((value): value is string => Boolean(value)) : [];
+      const alias = fields.length >= 2 ? fields.at(-2)! : '';
+      const column = fields.at(-1);
+      const operator = expression && Array.isArray(expression.name) ? stringNode(expression.name[0]) : undefined;
+      const right = expression && isRecord(expression.rexpr) ? expression.rexpr : undefined;
+      const castArg = right && isRecord(right.TypeCast) && isRecord(right.TypeCast.arg) ? right.TypeCast.arg : right;
+      const param = castArg && isRecord(castArg.ParamRef) ? castArg.ParamRef : undefined;
+      const index = param && typeof param.number === 'number' ? param.number - 1 : -1;
+      const relation = relations.get(alias);
+      const value = parameters[index];
+      if (relation && column && operator && typeof value === 'string' && index >= 0)
+        rawFilters.push({ alias: relation, column, operator, value });
+    });
+  } catch { /* Invalid SQL is rejected by the validator under test. */ }
+  const operations = [
+    ...aggregations.map(({ measure, operation }) => ({ kind: 'aggregate' as const, measure, operation, stages: [] })),
+    ...grains.map(({ measure, stages }) => ({ kind: 'aggregate' as const, measure, operation: stages.at(-1)!.operation, stages: [...stages] })),
+    ...expressions.map((expression, index) => ({ kind: 'expression' as const, output: names[index] ?? `expression_${index}`, expression })),
+  ];
+  const semanticPeriods = overrides.periods ?? periods.map((period, index) => ({ ...period, id: `period_${index}`, role: 'other' as const }));
+  const filters = rawFilters.flatMap(({ alias, column, operator, value }) =>
+    isFilterOperator(operator) && !semanticPeriods.some((period) => period.column === `${alias}.${column}`)
+      ? [{ column: `${alias}.${column}`, operator, value }] : []);
+  const outputType = (name: string): AtomicSqlSemanticContract['result']['requiredOutputs'][number]['type'] =>
+    /^(year|month|day|fm_record_count|report_count|rank)$/i.test(name) ? 'integer'
+      : /date|period/i.test(name) ? 'date'
+        : /^(department|unit|limit_status|name)$/i.test(name) ? 'string' : 'number';
+  const defaults: AtomicSqlSemanticContract['result'] = {
+    cardinality: 'rows', groupKeys: [],
+    requiredOutputs: (names.length ? names : ['__invalid_projection__']).map((name) => ({ name, type: outputType(name), nullable: true })),
+    emptyRows: 'valid', periodOutputs: [], limit: { rows: limit, intent: 'bounded' },
+  };
+  const expressionMeasures = new Set<string>();
+  const visitMetric = (expression: MetricExpression): void => {
+    if ('measure' in expression) expressionMeasures.add(expression.measure);
+    else if ('operator' in expression) { visitMetric(expression.left); visitMetric(expression.right); }
+  };
+  expressions.forEach(visitMetric);
+  const declaredMeasures = [...new Set([...measures, ...expressionMeasures,
+    ...(overrides.operations ?? []).flatMap((operation) => 'measure' in operation ? [operation.measure] : [])])];
+  return validateAtomicSqlContract(sql, parameters, schema, {
+    intentEvidence: 'model_proposed', measures: declaredMeasures, operations: overrides.operations ?? operations, filters: overrides.filters ?? filters,
+    periods: semanticPeriods,
+    result: { ...defaults, ...overrides.result }, dimensions: overrides.dimensions ?? [], ordering: overrides.ordering ?? [],
+  }, relationships);
+}
 
 const schema: SqlSchema = {
   'report_assistant.reports': { columns: {
@@ -35,7 +144,7 @@ const schema: SqlSchema = {
   } },
 };
 
-test('accepts parameterized aggregates, verified many-to-one joins, nested CTEs, subqueries, and ranking windows', async () => {
+test('accepts parameterized aggregates, verified joins and nested CTEs, and rejects undeclared ranking windows', async () => {
   const sql = `WITH monthly AS (
     SELECT f.year AS year, f.month AS month, sum(f.total_fm_hours) AS hours
     FROM public.fm_monthly_records f
@@ -46,13 +155,20 @@ test('accepts parameterized aggregates, verified many-to-one joins, nested CTEs,
     SELECT m.year AS year, m.month AS month, m.hours AS hours
     FROM (SELECT monthly.year AS year, monthly.month AS month, monthly.hours AS hours FROM monthly) m
   )
-  SELECT t.year AS year, t.month AS month, t.hours AS hours,
-    rank() OVER (ORDER BY t.hours DESC) AS rank
-  FROM totals t ORDER BY rank LIMIT 20`;
+  SELECT t.year AS year, t.month AS month, t.hours AS hours
+  FROM totals t LIMIT 20`;
   const result = await validateAtomicSql(sql, ['2026', 'true'], schema);
-  assert.deepEqual(result.columns.map(({ name }) => name), ['year', 'month', 'hours', 'rank']);
+  assert.deepEqual(result.columns.map(({ name }) => name), ['year', 'month', 'hours']);
   assert.equal(result.columns.find(({ name }) => name === 'hours')?.classification, 'AGGREGATE');
-  assert.equal(result.columns.find(({ name }) => name === 'rank')?.type, 'integer');
+  await assert.rejects(validateAtomicSql(sql.replace('t.hours AS hours', 't.hours AS hours, rank() OVER (ORDER BY t.hours DESC) AS rank'), ['2026', 'true'], schema),
+  { code: 'SQL_SEMANTIC_OPERATION_UNSUPPORTED' });
+  await assert.rejects(validateAtomicSql(sql.replace('LIMIT 20', 'ORDER BY t.hours DESC LIMIT 20'), ['2026', 'true'], schema),
+    { code: 'SQL_SEMANTIC_ORDERING_MISMATCH' });
+  const orderedSql = sql.replace('LIMIT 20', 'ORDER BY hours DESC LIMIT 20');
+  const ordered = await validateAtomicSql(orderedSql, ['2026', 'true'], schema, [], getApprovedSqlRelationships(), [], [], [], [], {
+    ordering: [{ output: 'hours', direction: 'desc' }],
+  });
+  assert.equal(ordered.columns.at(-1)?.name, 'hours');
 });
 
 test('accepts report count and date filtering with bound values', async () => {
@@ -97,7 +213,7 @@ test('checks requested direct aggregate operations through CTE projections', asy
   await assert.rejects(validateAtomicSql(
     'SELECT sum(f.total_fm_hours) AS overtime FROM public.fm_monthly_records f LIMIT 1',
     [], schema, [], getApprovedSqlRelationships(), requirements,
-  ), { code: 'SQL_SEMANTIC_AGGREGATION_MISMATCH' });
+  ), { code: 'SQL_SEMANTIC_CONTRACT_INVALID' });
 });
 
 test('checks requested arithmetic over aggregates and refuses constant-only proofs', async () => {
@@ -154,12 +270,28 @@ test('checks metric dimensions before accepting compound expressions', async () 
   ), { code: 'SQL_SEMANTIC_UNIT_UNKNOWN' });
 });
 
+test('rejects compound metric arithmetic across independently filtered periods', async () => {
+  const measure = 'report_assistant.reports.actual_manday';
+  const expression = { operator: '+' as const,
+    left: { measure, operation: 'sum' as const }, right: { measure, operation: 'sum' as const } };
+  const periods = [
+    { id: 'first', column: 'report_assistant.reports.report_date', start: '2025-01-01', endExclusive: '2026-01-01', role: 'other' as const },
+    { id: 'second', column: 'report_assistant.reports.report_date', start: '2026-01-01', endExclusive: '2027-01-01', role: 'other' as const },
+  ];
+  const sql = `SELECT sum(r.actual_manday) FILTER (WHERE r.report_date >= $1::date AND r.report_date < $2::date) +
+      sum(r.actual_manday) FILTER (WHERE r.report_date >= $3::date AND r.report_date < $4::date) AS total
+    FROM report_assistant.reports r LIMIT 1`;
+  await assert.rejects(validateAtomicSql(sql, ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01'], schema,
+    [measure], getApprovedSqlRelationships(), [], [expression], [], [], { periods }),
+  { code: 'SQL_SEMANTIC_EXPRESSION_MISMATCH' });
+});
+
 test('proves requested aggregation grains through safe nested CTEs', async () => {
   const measure = 'public.fm_monthly_records.total_fm_hours';
-  const grain = { measure, stages: [
+  const grain: MetricGrain = { measure, stages: [
     { operation: 'sum', dimensions: ['public.fm_monthly_records.year', 'public.fm_monthly_records.month'] },
     { operation: 'sum', dimensions: ['public.fm_monthly_records.year'] },
-  ] } as const;
+  ] };
   const query = `WITH monthly AS (
     SELECT f.year AS year, f.month AS month, sum(f.total_fm_hours) AS hours
     FROM public.fm_monthly_records f GROUP BY f.year, f.month
@@ -176,11 +308,34 @@ test('proves requested aggregation grains through safe nested CTEs', async () =>
   ), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
 });
 
+test('verifies nested statistical aggregation stages and rejects a substituted outer statistic', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const sql = `WITH yearly AS (
+      SELECT f.year AS year, stddev_pop(f.total_fm_hours) AS spread
+      FROM public.fm_monthly_records f GROUP BY f.year
+    ) SELECT avg(y.spread) AS average_spread FROM yearly y LIMIT 1`;
+  const stages = [
+    { operation: 'stddev_pop' as const, dimensions: ['public.fm_monthly_records.year'] },
+    { operation: 'avg' as const, dimensions: [] },
+  ];
+  const valid = await validateAtomicSql(sql, [], schema, [measure], getApprovedSqlRelationships(), [], [], [{ measure, stages }]);
+  assert.equal(valid.columns[0]?.name, 'average_spread');
+  await assert.rejects(validateAtomicSql(sql.replace('avg(y.spread)', 'sum(y.spread)'), [], schema, [measure],
+    getApprovedSqlRelationships(), [], [], [{ measure, stages }]), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
+  await assert.rejects(validateAtomicSql(`WITH yearly AS (
+      SELECT f.year AS year, stddev_pop(f.total_fm_hours) AS spread
+      FROM public.fm_monthly_records f GROUP BY f.year
+    ) SELECT avg(y.spread) AS average_spread FROM yearly y WHERE y.year >= $1::integer LIMIT 1`, ['2026'], schema,
+    [measure], getApprovedSqlRelationships(), [], [], [{ measure, stages }], [], {
+      filters: [{ column: 'public.fm_monthly_records.year', operator: '>=', value: '2026' }],
+    }), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
+});
+
 test('proves only approved parameterized date-truncation grains on date columns', async () => {
   const measure = 'report_assistant.reports.actual_manday';
-  const grain = { measure, stages: [{ operation: 'sum', dimensions: [
+  const grain: MetricGrain = { measure, stages: [{ operation: 'sum', dimensions: [
     'date_trunc:month:report_assistant.reports.report_date',
-  ] }] } as const;
+  ] }] };
   const query = `WITH monthly AS (
     SELECT date_trunc($1::text, r.report_date::timestamp) AS period, sum(r.actual_manday) AS days
     FROM report_assistant.reports r
@@ -192,6 +347,129 @@ test('proves only approved parameterized date-truncation grains on date columns'
   await assert.rejects(validateAtomicSql(
     query, ['week'], schema, [measure], getApprovedSqlRelationships(), [], [], [grain],
   ), { code: 'SQL_SEMANTIC_GRAIN_MISMATCH' });
+});
+
+test('validates dimensions, group identity, filters, and declared result outputs from the same contract', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const sql = `SELECT f.year AS year, sum(f.total_fm_hours) AS hours
+    FROM public.fm_monthly_records f WHERE f.year = $1::integer GROUP BY f.year LIMIT 20`;
+  const resultContract = {
+    cardinality: 'grouped' as const,
+    groupKeys: ['year'],
+    requiredOutputs: [
+      { name: 'year', type: 'integer' as const, nullable: false },
+      { name: 'hours', type: 'number' as const, nullable: true },
+    ],
+    emptyRows: 'valid' as const, periodOutputs: [], limit: { rows: 20, intent: 'bounded' as const },
+  };
+  const contract = {
+    dimensions: [{ source: 'public.fm_monthly_records.year', output: 'year', bucket: 'none' as const }],
+    result: resultContract,
+  };
+  const valid = await validateAtomicSql(sql, ['2026'], schema, [measure], getApprovedSqlRelationships(),
+    [{ measure, operation: 'sum' }], [], [], [], contract);
+  assert.equal(valid.columns.length, 2);
+
+  await assert.rejects(validateAtomicSql(sql, ['2026'], schema, [measure], getApprovedSqlRelationships(),
+    [{ measure, operation: 'sum' }], [], [], [], {
+      ...contract,
+      filters: [{ column: 'public.fm_monthly_records.year', operator: '=', value: '2025' }],
+    }), { code: 'SQL_SEMANTIC_FILTER_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT f.year AS year, sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f GROUP BY f.month LIMIT 20',
+    [], schema, [measure], getApprovedSqlRelationships(), [{ measure, operation: 'sum' }], [], [], [], contract,
+  ), { code: 'SQL_SEMANTIC_DIMENSION_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT f.year AS year, sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f WHERE f.year = $1::integer GROUP BY f.year LIMIT 10',
+    ['2026'], schema, [measure], getApprovedSqlRelationships(), [{ measure, operation: 'sum' }], [], [], [], contract,
+  ), { code: 'SQL_SEMANTIC_RESULT_LIMIT_MISMATCH' });
+});
+
+test('validates window operands, partitions, order, frame, and rejects uncontracted or mismatched windows', async () => {
+  const sql = `SELECT d.name AS name,
+      row_number() OVER (PARTITION BY d.name ORDER BY d.name ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+    FROM public.departments d ORDER BY rn DESC LIMIT 10`;
+  const window = { kind: 'window' as const, output: 'rn', function: 'row_number' as const, operand: null,
+    partitionBy: ['name'], orderBy: [{ dimension: 'name', direction: 'asc' as const }], frame: 'running' as const, adjacency: 'none' as const };
+  const contract = {
+    operations: [window], ordering: [{ output: 'rn', direction: 'desc' as const }],
+    result: { cardinality: 'rows' as const, groupKeys: [], emptyRows: 'valid' as const,
+      requiredOutputs: [{ name: 'name', type: 'string' as const, nullable: false }, { name: 'rn', type: 'integer' as const, nullable: false }],
+      periodOutputs: [], limit: { rows: 10, intent: 'bounded' as const } },
+  };
+  const valid = await validateAtomicSql(sql, [], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract);
+  assert.equal(valid.columns[1]?.name, 'rn');
+  await assert.rejects(validateAtomicSql(sql, [], schema), { code: 'SQL_SEMANTIC_OPERATION_UNSUPPORTED' });
+  await assert.rejects(validateAtomicSql(sql, [], schema, [], getApprovedSqlRelationships(), [], [], [], [], {
+    ...contract, operations: [{ ...window, partitionBy: [] }],
+  }), { code: 'SQL_SEMANTIC_WINDOW_MISMATCH' });
+  await assert.rejects(validateAtomicSql(sql.replace('ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW', 'ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING'),
+    [], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract), { code: 'SQL_SEMANTIC_WINDOW_MISMATCH' });
+});
+
+test('requires aggregate window operands to carry the contract aggregation grain', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const grain: MetricGrain = { measure, stages: [{ operation: 'sum', dimensions: ['public.fm_monthly_records.year'] }] };
+  const aggregateOperation: Extract<AtomicSqlSemanticContract['operations'][number], { kind: 'aggregate' }> =
+    { kind: 'aggregate', measure, operation: 'sum', stages: grain.stages };
+  const declaredWindow: Extract<AtomicSqlSemanticContract['operations'][number], { kind: 'window' }> = {
+    kind: 'window', output: 'running', function: 'sum', operand: 'hours', partitionBy: [],
+    orderBy: [{ dimension: 'year', direction: 'asc' }], frame: 'running', adjacency: 'none',
+  };
+  const sql = `WITH totals AS (
+      SELECT f.year AS year, sum(f.total_fm_hours) AS hours
+      FROM public.fm_monthly_records f GROUP BY f.year
+    ) SELECT t.year AS year, t.hours AS hours,
+      sum(t.hours) OVER (ORDER BY t.year ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running
+    FROM totals t ORDER BY year ASC LIMIT 20`;
+  const contract = {
+    measures: [measure],
+    operations: [aggregateOperation, declaredWindow],
+    dimensions: [{ source: 'public.fm_monthly_records.year', output: 'year', bucket: 'none' as const }],
+    ordering: [{ output: 'year', direction: 'asc' as const }],
+    result: { cardinality: 'grouped' as const, groupKeys: ['year'], emptyRows: 'valid' as const,
+      requiredOutputs: [{ name: 'year', type: 'integer' as const, nullable: false }, { name: 'hours', type: 'number' as const, nullable: true },
+        { name: 'running', type: 'number' as const, nullable: true }], periodOutputs: [], limit: { rows: 20, intent: 'bounded' as const } },
+  };
+  assert.equal((await validateAtomicSql(sql, [], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract)).columns[2]?.name, 'running');
+  await assert.rejects(validateAtomicSql(sql, [], schema, [], getApprovedSqlRelationships(), [], [], [], [], {
+    ...contract, operations: [aggregateOperation, { ...declaredWindow, operand: 'year' }],
+  }), { code: 'SQL_SEMANTIC_WINDOW_MISMATCH' });
+  await assert.rejects(validateAtomicSql(
+    'SELECT sum(f.total_fm_hours) OVER (ORDER BY f.year) AS running FROM public.fm_monthly_records f LIMIT 20', [], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], { ...contract, operations: [declaredWindow],
+      dimensions: [], ordering: [], result: { ...contract.result, cardinality: 'rows', groupKeys: [],
+        requiredOutputs: [{ name: 'running', type: 'number' as const, nullable: true }] } },
+  ), { code: 'SQL_SEMANTIC_WINDOW_MISMATCH' });
+});
+
+test('validates top-N ranking, deterministic ordering, group grain, and exact limit', async () => {
+  const measure = 'public.fm_monthly_records.total_fm_hours';
+  const sql = `WITH totals AS (
+      SELECT f.year AS year, sum(f.total_fm_hours) AS hours
+      FROM public.fm_monthly_records f GROUP BY f.year
+    ) SELECT t.year AS year, t.hours AS hours,
+      rank() OVER (ORDER BY t.hours DESC) AS rank
+    FROM totals t ORDER BY rank ASC, year ASC LIMIT 2`;
+  const contract = {
+    measures: [measure],
+    operations: [
+      { kind: 'aggregate' as const, measure, operation: 'sum' as const, stages: [] },
+      { kind: 'window' as const, output: 'rank', function: 'rank' as const, operand: null, partitionBy: [],
+        orderBy: [{ dimension: 'hours', direction: 'desc' as const }], frame: 'default' as const, adjacency: 'none' as const },
+      { kind: 'ranking' as const, measureOutput: 'hours', rankOutput: 'rank', direction: 'desc' as const, count: 2 },
+    ],
+    dimensions: [{ source: 'public.fm_monthly_records.year', output: 'year', bucket: 'none' as const }],
+    ordering: [{ output: 'rank', direction: 'asc' as const }, { output: 'year', direction: 'asc' as const }],
+    result: { cardinality: 'top_n' as const, groupKeys: ['year'], emptyRows: 'valid' as const,
+      requiredOutputs: [{ name: 'year', type: 'integer' as const, nullable: false }, { name: 'hours', type: 'number' as const, nullable: true },
+        { name: 'rank', type: 'integer' as const, nullable: false }], periodOutputs: [], limit: { rows: 2, intent: 'top_n' as const } },
+  };
+  assert.equal((await validateAtomicSql(sql, [], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract)).limit, 2);
+  await assert.rejects(validateAtomicSql(sql.replace('ORDER BY rank ASC, year ASC', 'ORDER BY rank ASC'), [], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], contract), { code: 'SQL_SEMANTIC_ORDERING_MISMATCH' });
+  await assert.rejects(validateAtomicSql(sql.replace('rank() OVER (ORDER BY t.hours DESC)', 'rank() OVER (ORDER BY t.hours ASC)'), [], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], contract), { code: 'SQL_SEMANTIC_WINDOW_MISMATCH' });
 });
 
 test('requires the exact parameterized date range declared by the analytical plan', async () => {
@@ -226,6 +504,46 @@ test('requires the exact parameterized date range declared by the analytical pla
   ), { code: 'SQL_SEMANTIC_PERIOD_MISMATCH' });
 });
 
+test('validates independent period-to-aggregate lineage and absolute comparison arithmetic', async () => {
+  const measure = 'report_assistant.reports.actual_manday';
+  const periods = [
+    { id: 'baseline', column: 'report_assistant.reports.report_date', start: '2025-01-01', endExclusive: '2026-01-01', role: 'baseline' as const },
+    { id: 'target', column: 'report_assistant.reports.report_date', start: '2026-01-01', endExclusive: '2027-01-01', role: 'target' as const },
+  ];
+  const sql = `WITH totals AS (
+      SELECT sum(r.actual_manday) FILTER (WHERE r.report_date >= $1::date AND r.report_date < $2::date) AS baseline_hours,
+        sum(r.actual_manday) FILTER (WHERE r.report_date >= $3::date AND r.report_date < $4::date) AS target_hours
+      FROM report_assistant.reports r
+    ) SELECT t.baseline_hours AS baseline_hours, t.target_hours AS target_hours,
+      t.target_hours - t.baseline_hours AS change
+    FROM totals t LIMIT 1`;
+  const contract = {
+    measures: [measure], periods, operations: [{ kind: 'comparison' as const, output: 'change', measure, operation: 'sum' as const,
+      baselinePeriodId: 'baseline', baselineOutput: 'baseline_hours', targetPeriodId: 'target', targetOutput: 'target_hours', calculation: 'absolute_difference' as const }],
+    result: { cardinality: 'scalar' as const, groupKeys: [], emptyRows: 'valid' as const,
+      requiredOutputs: [{ name: 'baseline_hours', type: 'number' as const, nullable: true },
+        { name: 'target_hours', type: 'number' as const, nullable: true }, { name: 'change', type: 'number' as const, nullable: true }],
+      periodOutputs: [{ periodId: 'baseline', output: 'baseline_hours' }, { periodId: 'target', output: 'target_hours' }],
+      limit: { rows: 1, intent: 'scalar' as const } },
+  };
+  const valid = await validateAtomicSql(sql, ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01'], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], contract);
+  assert.equal(valid.columns.at(-1)?.classification, 'AGGREGATE');
+  const percentageSql = sql.replace('t.target_hours - t.baseline_hours',
+    '((t.target_hours::numeric - t.baseline_hours::numeric) / NULLIF(t.baseline_hours::numeric, $5::numeric)) * $6::numeric');
+  const percentageContract = { ...contract, operations: [{ ...contract.operations[0]!, calculation: 'percentage_change' as const }] };
+  assert.equal((await validateAtomicSql(percentageSql, ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01', '0', '100'], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], percentageContract)).columns.at(-1)?.name, 'change');
+  await assert.rejects(validateAtomicSql(percentageSql, ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01', '1', '100'], schema,
+    [], getApprovedSqlRelationships(), [], [], [], [], percentageContract), { code: 'SQL_SEMANTIC_COMPARISON_MISMATCH' });
+  await assert.rejects(validateAtomicSql(sql.replace('$3::date', '$1::date'),
+    ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01'], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract),
+  { code: 'SQL_SEMANTIC_PERIOD_MISMATCH' });
+  await assert.rejects(validateAtomicSql(sql.replace('t.target_hours - t.baseline_hours', 't.baseline_hours - t.target_hours'),
+    ['2025-01-01', '2026-01-01', '2026-01-01', '2027-01-01'], schema, [], getApprovedSqlRelationships(), [], [], [], [], contract),
+  { code: 'SQL_SEMANTIC_COMPARISON_MISMATCH' });
+});
+
 test('rejects aggregates sourced from the multiplied side of a verified join', async () => {
   const fanoutSchema: SqlSchema = {
     ...schema,
@@ -246,8 +564,14 @@ test('accepts parameterized IN and BETWEEN, typed NULLIF arithmetic, and a bound
      FROM public.fm_monthly_records f
      WHERE f.year IN ($3::integer, $4::integer) AND f.month BETWEEN $5::integer AND $6::integer
      LIMIT $7::integer`,
-    ['100', '0', '2025', '2026', '1', '12', '25'], schema,
+    ['100', '0', '2025', '2026', '1', '12', '25'], schema, [], getApprovedSqlRelationships(), [], [], [], [], {
+      filters: [
+        { column: 'public.fm_monthly_records.year', operator: 'in', values: ['2025', '2026'] },
+        { column: 'public.fm_monthly_records.month', operator: 'between', lower: '1', upper: '12' },
+      ],
+    },
   );
+  assert.equal(result.limit, 25);
   assert.equal(result.columns[0]?.type, 'number');
   assert.equal(result.columns[0]?.classification, 'AGGREGATE');
   await assert.rejects(validateAtomicSql(
@@ -384,12 +708,13 @@ test('SQL execution accepts only relationships verified by the current database 
 test('rejects unbound, unused, noncontiguous, and unbounded parameters/results', async () => {
   await assert.rejects(validateAtomicSql('SELECT d.name AS name FROM public.departments d WHERE d.name = $1 LIMIT 1', [], schema), { code: 'SQL_PARAMETER_REFERENCE_INVALID' });
   await assert.rejects(validateAtomicSql('SELECT d.name AS name FROM public.departments d WHERE d.name = $2 LIMIT 1', ['ops', 'dep'], schema), { code: 'SQL_PARAMETER_COUNT_MISMATCH' });
-  await assert.rejects(validateAtomicSql('SELECT d.name AS name FROM public.departments d LIMIT 101', [], schema), { code: 'SQL_RESULT_LIMIT_INVALID' });
+  await assert.rejects(validateAtomicSql('SELECT d.name AS name FROM public.departments d LIMIT 101', [], schema), { code: 'SQL_SEMANTIC_CONTRACT_INVALID' });
   await assert.rejects(validateAtomicSql('SELECT d.name AS name FROM public.departments d', [], schema), { code: 'SQL_RESULT_LIMIT_REQUIRED' });
 });
 
 test('emits query structure without values and identifies rejected AST paths', async () => {
   const structure = await describeAtomicSqlStructure("WITH totals AS (SELECT sum(f.total_fm_hours) AS total FROM public.fm_monthly_records f WHERE f.year = $1::integer) SELECT t.total AS result FROM totals t LIMIT 1");
+  if ('parseFailed' in structure) assert.fail('query structure parsing should succeed');
   assert.deepEqual(structure.relations, ['public.fm_monthly_records']);
   assert.deepEqual(structure.columns, ['total_fm_hours', 'year']);
   assert.equal(structure.unapprovedRelationCount, 0);

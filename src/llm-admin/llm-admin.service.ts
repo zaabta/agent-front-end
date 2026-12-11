@@ -487,6 +487,20 @@ export class LlmAdminService implements OnModuleInit {
     return this.savePrivacyPolicyConfig(next, userId, tenantId);
   }
 
+  async updatePrivacyControls(input: unknown, userId: string, tenantId?: string) {
+    if (!input || typeof input !== 'object' || Array.isArray(input))
+      throw new BadRequestException(PRIVACY_ERRORS.POLICY_INVALID);
+    const controls = input as Record<string, unknown>;
+    if (typeof controls.maskingEnabled !== 'boolean' || typeof controls.unmaskingEnabled !== 'boolean')
+      throw new BadRequestException(PRIVACY_ERRORS.POLICY_INVALID);
+    const current = await loadPrivacyPolicyConfig(this.prisma, tenantId);
+    return this.savePrivacyPolicyConfig(
+      this.parsePrivacyConfig({ ...current, ...controls }),
+      userId,
+      tenantId,
+    );
+  }
+
   private async savePrivacyPolicyConfig(value: PrivacyPolicyConfig, userId: string, tenantId?: string) {
     const key = tenantId ? PRIVACY_POLICY_TENANT_SETTING_KEY(tenantId) : PRIVACY_POLICY_SETTING_KEY;
     const serialized = JSON.stringify(value);

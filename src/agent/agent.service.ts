@@ -431,11 +431,7 @@ export class AgentService implements OnModuleDestroy {
         final.contextRelevant,
         final.outcome === 'failure' ? 'failed' : 'completed',
         final.evidenceReferences,
-      );
-      await this.conversationContext.setPendingToolCall(
-        turn.conversationId,
-        principal,
-        (final.pendingToolCall ?? null) as unknown as Prisma.InputJsonValue | null,
+        final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
       );
       if (final.contextRelevant || final.toolEvidence?.length)
         await this.persistToolEvidence(turn.conversationId, principal, final.toolEvidence ?? []);
@@ -457,10 +453,6 @@ export class AgentService implements OnModuleDestroy {
         },
       };
     } catch (error) {
-      if (turn.pendingToolCall)
-        await this.conversationContext
-          .setPendingToolCall(turn.conversationId, principal, null)
-          .catch(() => undefined);
       await this.finishAssistantTurn(turn.conversationId, turn.assistantMessageId, 'failed').catch(
         () => undefined,
       );
@@ -534,11 +526,7 @@ export class AgentService implements OnModuleDestroy {
         final.contextRelevant,
         final.outcome === 'failure' ? 'failed' : 'completed',
         final.evidenceReferences,
-      );
-      await this.conversationContext.setPendingToolCall(
-        turn.conversationId,
-        principal,
-        (final.pendingToolCall ?? null) as unknown as Prisma.InputJsonValue | null,
+        final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
       );
       if (final.contextRelevant || final.toolEvidence?.length)
         await this.persistToolEvidence(turn.conversationId, principal, final.toolEvidence ?? []);
@@ -583,10 +571,6 @@ export class AgentService implements OnModuleDestroy {
         classified: Boolean(failure),
         durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
       }));
-      if (turn.pendingToolCall)
-        await this.conversationContext
-          .setPendingToolCall(turn.conversationId, principal, null)
-          .catch(() => undefined);
       await this.finishAssistantTurn(
         turn.conversationId,
         turn.assistantMessageId,
@@ -735,6 +719,7 @@ export class AgentService implements OnModuleDestroy {
     )
       return null;
     return {
+      ...(pending.kind === 'intent' ? { kind: 'intent' as const } : {}),
       toolId: pending.toolId,
       args: pending.args as Record<string, unknown>,
       missingFields: pending.missingFields as string[],
@@ -814,6 +799,7 @@ export class AgentService implements OnModuleDestroy {
     preserveConversationContext = false,
     status: 'completed' | 'failed' = 'completed',
     evidenceReferences: AgentStreamResult['evidenceReferences'] = [],
+    pendingToolCall?: PendingToolCall | null,
   ) {
     const contextModel = (this.prisma as unknown as { conversationContext?: { upsert?: unknown } })
       .conversationContext;
@@ -842,6 +828,12 @@ export class AgentService implements OnModuleDestroy {
             sources,
             selection,
             preserveConversationContext,
+          );
+        if (status === 'completed' && pendingToolCall !== undefined)
+          await this.conversationContext.setPendingToolCall(
+            conversationId, principal,
+            pendingToolCall as unknown as Prisma.InputJsonValue | null,
+            transaction,
           );
       });
       return;

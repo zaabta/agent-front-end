@@ -77,13 +77,13 @@ export class ConversationContextService {
       ) as Array<{ pending_tool_call: unknown; tool_evidence: unknown }>;
       return {
         ...context,
-        pendingToolCall: rows[0]?.pending_tool_call ?? null,
+        pendingToolCall: this.decryptPendingToolCall(rows[0]?.pending_tool_call, conversationId, principal),
         toolEvidence: this.decryptToolEvidence(rows[0]?.tool_evidence),
       };
     }
     return {
       ...context,
-      pendingToolCall: (context as any).pendingToolCall ?? null,
+      pendingToolCall: this.decryptPendingToolCall((context as { pendingToolCall?: unknown }).pendingToolCall, conversationId, principal),
       toolEvidence: this.decryptToolEvidence((context as any).toolEvidence),
     };
   }
@@ -92,16 +92,22 @@ export class ConversationContextService {
     conversationId: string,
     principal: AuthPrincipal,
     pendingToolCall: Prisma.InputJsonValue | null,
+    transaction?: Prisma.TransactionClient,
   ): Promise<void> {
-    const rawDb = this.prisma as any;
+    const stored = pendingToolCall === null ? null : {
+      version: 1,
+      ...encryptCredential(JSON.stringify({ conversationId, tenantId: principal.tenantId,
+        ownerId: principal.userId, pendingToolCall })),
+    };
+    const rawDb = transaction ?? this.prisma;
     if (typeof rawDb.$executeRaw === 'function') {
       const changed = await rawDb.$executeRaw(
-        Prisma.sql`UPDATE "conversation_contexts" SET "pending_tool_call" = ${pendingToolCall === null ? null : JSON.stringify(pendingToolCall)}::jsonb WHERE "conversation_id" = ${conversationId}::uuid AND "tenant_id" = ${principal.tenantId} AND "owner_id" = ${principal.userId}`,
+        Prisma.sql`UPDATE "conversation_contexts" SET "pending_tool_call" = ${stored === null ? null : JSON.stringify(stored)}::jsonb WHERE "conversation_id" = ${conversationId}::uuid AND "tenant_id" = ${principal.tenantId} AND "owner_id" = ${principal.userId}`,
       );
       if (changed !== 1) throw new Error('CONVERSATION_CONTEXT_SCOPE_MISMATCH');
       return;
     }
-    const model = this.prisma.conversationContext;
+    const model = (transaction ?? this.prisma).conversationContext;
     if (!model?.upsert) return;
     const scope = { conversationId, tenantId: principal.tenantId, ownerId: principal.userId };
     const existing = await model.findFirst({ where: { conversationId } });
@@ -109,9 +115,28 @@ export class ConversationContextService {
       throw new Error('CONVERSATION_CONTEXT_SCOPE_MISMATCH');
     await (model as any).upsert({
       where: { conversationId },
-      create: { ...scope, pendingToolCall: pendingToolCall ?? Prisma.DbNull },
-      update: { pendingToolCall: pendingToolCall ?? Prisma.DbNull },
+      create: { ...scope, pendingToolCall: stored ?? Prisma.DbNull },
+      update: { pendingToolCall: stored ?? Prisma.DbNull },
     });
+  }
+
+  private decryptPendingToolCall(value: unknown, conversationId: string, principal: AuthPrincipal): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const envelope = value as Record<string, unknown>;
+    if (envelope.version === undefined)
+      return typeof envelope.toolId === 'string' && typeof envelope.intent === 'string' ? value : null;
+    if (envelope.version !== 1 || typeof envelope.ciphertext !== 'string' ||
+        typeof envelope.iv !== 'string' || typeof envelope.authTag !== 'string') return null;
+    try {
+      const decoded: unknown = JSON.parse(decryptCredential({ ciphertext: envelope.ciphertext,
+        iv: envelope.iv, authTag: envelope.authTag }));
+      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) return null;
+      const payload = decoded as Record<string, unknown>;
+      return payload.conversationId === conversationId && payload.tenantId === principal.tenantId &&
+        payload.ownerId === principal.userId ? payload.pendingToolCall ?? null : null;
+    } catch {
+      return null;
+    }
   }
 
   async setToolEvidence(

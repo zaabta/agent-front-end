@@ -19,7 +19,7 @@ import { api, ApiError } from "../../lib/api/client";
 import { useAuth } from "../../lib/auth/AuthProvider";
 import type { z } from "zod";
 import { llmUsageLogSchema } from "../../lib/api/schemas";
-import { documentOcrText } from "./llm-management.i18n";
+import { documentOcrText, privacyControlsText } from "./llm-management.i18n";
 
 type UsageLog = z.infer<typeof llmUsageLogSchema>;
 type LlmRole = "router" | "planner" | "answer" | "rag";
@@ -93,7 +93,9 @@ function ownerPermissionMessage(error: unknown) {
 }
 
 export function LlmManagement() {
-  const ocrText = documentOcrText[typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("tr") ? "tr" : "en"];
+  const userLocale = typeof navigator !== "undefined" ? navigator.language.toLowerCase() : "en";
+  const ocrText = documentOcrText[userLocale.startsWith("tr") ? "tr" : "en"];
+  const privacyText = privacyControlsText[userLocale.startsWith("ar") ? "ar" : userLocale.startsWith("tr") ? "tr" : "en"];
   const auth = useAuth();
   const qc = useQueryClient();
   const [filter, setFilter] = useState("7d");
@@ -153,6 +155,12 @@ export function LlmManagement() {
   const ocrModels = useQuery({
     queryKey: ["llm-ocr-models"],
     queryFn: ({ signal }) => api.llmOcrModels(signal),
+    enabled: !!auth.session,
+    retry: 0,
+  });
+  const privacySettings = useQuery({
+    queryKey: ["privacy-controls"],
+    queryFn: ({ signal }) => api.privacyConfiguration(undefined, signal),
     enabled: !!auth.session,
     retry: 0,
   });
@@ -246,6 +254,16 @@ export function LlmManagement() {
     onSuccess: async () => {
       await Promise.all([ocrSettings.refetch(), ocrModels.refetch(), models.refetch(), providers.refetch()]);
       setNotice(ocrText.saved);
+      setError("");
+    },
+    onError: handleAdminError,
+  });
+  const updatePrivacyControls = useMutation({
+    mutationFn: (controls: { maskingEnabled: boolean; unmaskingEnabled: boolean }) =>
+      api.updatePrivacyControls(controls),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["privacy-controls"] });
+      setNotice(privacyText.saved);
       setError("");
     },
     onError: handleAdminError,
@@ -622,6 +640,50 @@ export function LlmManagement() {
                 "Select the model used for retrieval ranking and optional graph extraction.",
               )}
             </div>
+            <section className="ocr-settings-card" aria-labelledby="privacy-controls-title">
+              <header className="ocr-settings-header">
+                <span className="ocr-settings-icon"><ShieldCheck size={19} /></span>
+                <div className="ocr-settings-intro">
+                  <h3 id="privacy-controls-title">{privacyText.title}</h3>
+                  <p>{privacyText.description}</p>
+                </div>
+              </header>
+              {privacySettings.isLoading ? (
+                <p className="llm-permission">{privacyText.loading}</p>
+              ) : privacySettings.isError ? (
+                <div className="inline-error" role="alert">
+                  <span>{ownerPermissionMessage(privacySettings.error) || privacyText.unavailable}</span>
+                  <button type="button" onClick={() => void privacySettings.refetch()}>{privacyText.retry}</button>
+                </div>
+              ) : (
+                <div className="ocr-settings-primary">
+                  <label className="privacy-control-toggle">
+                    <input
+                      type="checkbox"
+                      checked={privacySettings.data!.maskingEnabled}
+                      disabled={updatePrivacyControls.isPending}
+                      onChange={(event) => updatePrivacyControls.mutate({
+                        maskingEnabled: event.target.checked,
+                        unmaskingEnabled: privacySettings.data!.unmaskingEnabled,
+                      })}
+                    />
+                    <span><b>{privacyText.masking}</b><small>{privacyText.maskingHelp}</small></span>
+                  </label>
+                  <label className="privacy-control-toggle">
+                    <input
+                      type="checkbox"
+                      checked={privacySettings.data!.unmaskingEnabled}
+                      disabled={updatePrivacyControls.isPending}
+                      onChange={(event) => updatePrivacyControls.mutate({
+                        maskingEnabled: privacySettings.data!.maskingEnabled,
+                        unmaskingEnabled: event.target.checked,
+                      })}
+                    />
+                    <span><b>{privacyText.unmasking}</b><small>{privacyText.unmaskingHelp}</small></span>
+                  </label>
+                </div>
+              )}
+            </section>
             <section className="ocr-settings-card" aria-labelledby="ocr-settings-title">
               <header className="ocr-settings-header">
                 <span className="ocr-settings-icon"><MessageSquareText size={19} /></span>

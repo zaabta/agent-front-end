@@ -330,6 +330,8 @@ export const privacyConfigurationSchema = z.object({
   actions: z.array(z.string()),
   rules: z.array(privacyPolicySchema),
   sensitiveTerms: z.array(z.string()),
+  maskingEnabled: z.boolean(),
+  unmaskingEnabled: z.boolean(),
   providerTrust: z.object({
     effectiveEndpoint: z.string().optional(),
     trusted: z.boolean(),

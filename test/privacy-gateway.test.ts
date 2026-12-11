@@ -44,6 +44,25 @@ test('external requests are masked and answer references restore locally', async
   assert.doesNotMatch(JSON.stringify(metrics), /Ahmet Yılmaz|102938|ali@example\.test/);
 });
 
+test('privacy controls independently disable reversible masking and answer restoration', () => {
+  const schema = {
+    type: 'object',
+    properties: { employee: { type: 'string', 'x-sitepilot-security': 'personal' } },
+  };
+  const maskingOff = createPrivacyGateway({ rules: [], sensitiveTerms: [], maskingEnabled: false });
+  maskingOff.setDestination(external);
+  const redacted = maskingOff.protectEvidence({ employee: 'Synthetic Person' }, schema);
+  assert.equal(JSON.parse(redacted).employee, '[REDACTED]');
+  assert.doesNotMatch(redacted, /Synthetic Person/);
+  assert.equal(maskingOff.mask('Synthetic Person', { classification: 'PERSONAL' }), '[REDACTED]');
+
+  const unmaskingOff = createPrivacyGateway({ rules: [], sensitiveTerms: [], unmaskingEnabled: false });
+  unmaskingOff.setDestination(external);
+  const protectedValue = JSON.parse(unmaskingOff.protectEvidence({ employee: 'Synthetic Person' }, schema));
+  assert.match(protectedValue.employee, /^⟦VALUE:STRING:/);
+  assert.deepEqual(unmaskingOff.restoreForAnswer(protectedValue), { employee: '[REDACTED]' });
+});
+
 test('credential-like input is never restored into a model answer', async () => {
   const privacy = createPrivacyGateway();
   let outbound = '';

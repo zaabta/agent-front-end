@@ -89,6 +89,9 @@ export const planSchema = z.object({
   args: z.record(z.string(), z.unknown()).optional(),
   steps: z.array(planStepSchema).min(2).max(4).optional(),
   reply: z.string().max(500).optional(),
+  missingFields: z.array(z.string().trim().min(1).max(100)).min(1).max(8).optional(),
+  pendingDisposition: z.enum(['resume', 'new_request']).optional(),
+  resolvedRequest: z.string().min(1).max(6000).optional(),
   evidenceAssessment: evidenceAssessmentSchema.optional(),
   recoveryAction: z.enum(['retry', 'alternative', 'partial', 'stop']).optional(),
 });
@@ -115,6 +118,7 @@ export type PlannerState = {
   currentToolResults?: ToolEvidenceResult[];
   semanticDiscovery?: unknown;
   pendingToolCall?: {
+    kind?: 'intent';
     toolId: string;
     args: Record<string, unknown>;
     missingFields: string[];

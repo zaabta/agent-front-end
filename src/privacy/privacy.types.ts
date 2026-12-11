@@ -21,4 +21,9 @@ export type PrivacyPolicyRule = {
   tenantId?: string;
   terms?: string[];
 };
-export type PrivacyPolicyConfig = { rules: PrivacyPolicyRule[]; sensitiveTerms: string[] };
+export type PrivacyPolicyConfig = {
+  rules: PrivacyPolicyRule[];
+  sensitiveTerms: string[];
+  maskingEnabled?: boolean;
+  unmaskingEnabled?: boolean;
+};
