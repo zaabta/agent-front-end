@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createPlannerNode } from '../src/agent/graph/planner-node.js';
+import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
+
+test('planner retries an intent resume that omits the complete resolved request', async () => {
+  let calls = 0;
+  const routerModel = {
+    withStructuredOutput: () => ({ invoke: async () => ({ parsed: ++calls === 1
+      ? { operation: 'retrieve', pendingDisposition: 'resume' }
+      : { operation: 'retrieve', pendingDisposition: 'resume', resolvedRequest: 'Find the highest overtime department in November 2026.' } }) }),
+  } as any;
+  const plan = createPlannerNode({ privacy: createPrivacyGateway(), routerModel });
+  const result = await plan({
+    message: 'November 2026', history: [], memories: [], principal: { userId: 'user-a', tenantId: 'tenant-a', authMethod: 'jwt' },
+    signal: new AbortController().signal, requestId: 'intent-schema-recovery',
+    runtime: { router: { provider: 'openai', model: 'router-test', apiKey: 'test' }, planner: { provider: 'openai', model: 'planner-test', apiKey: 'test' } } as any,
+    planningAttempts: 0, catalog: [], pendingToolCall: { kind: 'intent', toolId: 'intent_clarification', args: {},
+      missingFields: ['period'], intent: 'Find the highest overtime department.', attempts: 1 }, llmCalls: 0,
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.plan.resolvedRequest, 'Find the highest overtime department in November 2026.');
+  assert.equal(result.llmCalls, 2);
+});

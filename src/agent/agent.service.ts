@@ -563,6 +563,15 @@ export class AgentService implements OnModuleDestroy {
       const failure = safeAgentFailure(error);
       console.error(JSON.stringify({
         event: 'agent_stream_graph_failure',
+        diagnosticCode: error instanceof Error &&
+          [
+            'INTENT_DISPOSITION_REQUIRED',
+            'RESOLVED_REQUEST_REQUIRED',
+            'INTENT_CLARIFICATION_LIMIT',
+            'INTENT_CLARIFICATION_FIELDS_REQUIRED',
+          ].includes(error.message)
+            ? error.message
+            : 'UNCLASSIFIED',
         requestId: failure?.requestId ?? turn.assistantMessageId,
         runId,
         stage: currentStage,

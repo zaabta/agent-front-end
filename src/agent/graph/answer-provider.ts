@@ -143,13 +143,14 @@ export function renderSqlResult(result: ToolEvidenceResult | undefined, message:
   if (!result || result.name !== 'sql_analytics' || !result.outputSchema) return undefined;
   const data = result.result as any;
   if (data?.execution?.status !== 'completed' || !Array.isArray(data.rows) || !Array.isArray(data.columns)) return undefined;
-  if (data?.resultVerification?.status !== 'valid' ||
-      !['complete', 'not_assessed'].includes(data.resultVerification.completeness) || data.resultVerification.possibleTruncation) return undefined;
+  if (data?.sqlReview?.decision !== 'accept') return undefined;
   const rowsSchema = (result.outputSchema as any).properties?.rows;
   if (!rowsSchema) return undefined;
-  const protectedRows = privacy.protectEvidence(data.rows, rowsSchema, { source: 'registered-tool', classification: result.classification });
+  const protectedRows = privacy.protectEvidence(data, result.outputSchema, { source: 'registered-tool', classification: result.classification });
   if (typeof protectedRows !== 'string' || /\[(?:REDACTED|REDACTED_SECRET)\]/u.test(protectedRows)) return undefined;
-  const protectedResult = JSON.parse(protectedRows) as typeof data.rows;
+  const protectedEnvelope = JSON.parse(protectedRows);
+  if (!Array.isArray(protectedEnvelope?.rows)) return undefined;
+  const protectedResult = protectedEnvelope.rows as typeof data.rows;
   const restored = { ...data, rows: privacy.restoreForAnswer(protectedResult) as typeof data.rows };
   const shape = (value: any) => {
     const columns = Array.isArray(value?.columns) ? value.columns : [];
@@ -186,7 +187,7 @@ export function renderSqlResult(result: ToolEvidenceResult | undefined, message:
       : null,
   }));
   if (/\[(?:REDACTED|REDACTED_SECRET)\]|⟦VALUE:|\[FR_/u.test(JSON.stringify(restored.rows))) return undefined;
-  if (!Array.isArray(restored.rows) || !restored.rows.length || !Array.isArray(restored.columns) || !restored.columns.length) return undefined;
+  if (!Array.isArray(restored.rows) || !Array.isArray(restored.columns) || !restored.columns.length) return undefined;
   const names = restored.columns.map((column: any) => column?.name);
   if (names.some((name: unknown) => typeof name !== 'string' || !name.trim()) || new Set(names).size !== names.length ||
     restored.rows.some((row: any) => !row || typeof row !== 'object' || names.some((name: string) => !Object.hasOwn(row, name)))) return undefined;
@@ -195,6 +196,10 @@ export function renderSqlResult(result: ToolEvidenceResult | undefined, message:
     name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toLocaleUpperCase(locale)));
   const missing = locale === 'tr-TR' ? 'Veri yok' : locale === 'ar-SA' ? 'لا توجد قيمة' : 'No value';
   const rows = restored.rows as Array<Record<string, unknown>>;
+  if (rows.length === 0) return locale === 'tr-TR' ? 'Sorgu tamamlandı. Belirtilen koşullarla eşleşen kayıt bulunamadı.'
+    : locale === 'ar-SA' ? 'تم تنفيذ الاستعلام بنجاح، ولم توجد سجلات تطابق الشروط.'
+    : locale === 'ru-RU' ? 'Запрос выполнен. Подходящих записей нет.'
+    : 'The query completed successfully. No records matched the conditions.';
   if (rows.length === 1) return rows[0] && restored.columns.map((column: any) => {
     const precision = (result.outputSchema as any)?.properties?.rows?.items?.properties?.[column.name]?.['x-sitepilot-precision'];
     const raw = rows[0]![column.name];
@@ -387,7 +392,8 @@ export function createAnswerProvider(deps: {
       }));
     }
     if (deterministic) {
-      const answer = deps.privacy.restoreForAnswer(deterministic);
+      const resultIncomplete = latestResult?.name === 'sql_analytics' ? executionIncomplete : incomplete;
+      const answer = latestResult?.name === 'sql_analytics' ? deterministic : deps.privacy.restoreForAnswer(deterministic);
       const evidenceIds: string[] = latestResult?.name === 'structuredRowLookup'
         ? ((latestResult.result as any)?.records ?? []).map((_: unknown, index: number) => `S${index + 1}`)
         : [prepared.promptResults.at(-1)?.evidenceId].filter((id): id is string => Boolean(id));
@@ -404,8 +410,8 @@ export function createAnswerProvider(deps: {
       return {
         answer, evidenceReferences, sources, persistenceSources: prepared.sources,
         citationValidation: 'valid' as const, verificationStatus: 'unverified' as const,
-        outcome: incomplete ? 'empty' as const : 'success' as const,
-        ...(incomplete ? { terminationReason: 'evidence_incomplete' } : {})
+        outcome: resultIncomplete ? 'empty' as const : 'success' as const,
+        ...(resultIncomplete ? { terminationReason: 'evidence_incomplete' } : {})
       };
     }
     const history = JSON.stringify(boundedConversationContext(state.history, 8, 3000));
@@ -419,7 +425,7 @@ export function createAnswerProvider(deps: {
       const answer = specificSource
         ? 'The specifically requested file returned no relevant authorized evidence, so I cannot answer from it. I did not substitute another source.'
         : state.sourceLimitations.length
-          ? 'I could not retrieve enough evidence from the authorized workspace sources because a required source was unavailable. I did not infer an answer.'
+          ? 'I could not complete the requested analysis or retrieve sufficient authorized evidence. I did not infer an answer.'
           : 'I could not find enough evidence in the authorized workspace sources to answer this question.';
       return {
         answer, evidenceReferences: [], sources: [], persistenceSources: [], citationValidation: 'no-evidence' as const,

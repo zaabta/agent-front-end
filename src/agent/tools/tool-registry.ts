@@ -157,7 +157,8 @@ export type PlannedToolSelection = { id: string; args: unknown };
 export function sqlAnalyticsEvidence(result: unknown) {
   const value = result as {
     columns?: Array<{ name: string; type: string; classification: string }>;
-    resultVerification?: { status?: string; contractSatisfied?: boolean; completeness?: string; answerVerification?: string; possibleTruncation?: boolean; empty?: boolean; rowLimit?: number; periodCoverage?: string };
+    limitReached?: boolean;
+    sqlReview?: { decision?: string };
   };
   const properties = Object.fromEntries((value.columns ?? []).map((column) => [column.name, {
     type: column.type === 'integer' || column.type === 'number' ? 'number' : column.type === 'boolean' ? 'boolean' : 'string',
@@ -170,21 +171,11 @@ export function sqlAnalyticsEvidence(result: unknown) {
       status: 'completed' as const,
       evidence: {
         execution: 'completed' as const, authorization: 'authorized' as const,
-        completeness: value.resultVerification?.possibleTruncation || value.resultVerification?.completeness === 'incomplete' ? 'incomplete' as const :
-          value.resultVerification?.completeness === 'complete' ? 'complete' as const : 'not_assessed' as const,
+        completeness: 'not_assessed' as const,
         intentSatisfied: false, answerVerified: 'unverified' as const,
-        reason: value.resultVerification?.possibleTruncation ? 'bounded_result_limit_may_truncate_rows' :
-          value.resultVerification?.periodCoverage === 'missing' ? 'required_period_value_missing' :
-          value.resultVerification?.empty ? 'contract_valid_empty_result' : 'natural_language_intent_unverified',
+        reason: value.limitReached ? 'row_limit_reached_completeness_unassessed' : 'natural_language_intent_unverified',
       },
     },
-    sourceLimitations: [value.resultVerification?.possibleTruncation
-      ? `The result reached its declared ${value.resultVerification?.rowLimit ?? 'unknown'}-row limit and may be truncated.`
-      : value.resultVerification?.periodCoverage === 'missing'
-        ? 'One or more required period outputs are NULL or missing, so period coverage is incomplete.'
-      : value.resultVerification?.completeness === 'complete'
-        ? 'The result matches its declared scalar contract; natural-language intent was not independently verified.'
-        : 'The result matches its declared output and group grain; complete period and group coverage was not established.'],
   };
 }
 

@@ -274,11 +274,24 @@ export function createPlannerNode(deps: {
       planSchema,
       { ...(method ? { method } : {}), strict: false, includeRaw: true },
     );
+    const validationSchema = planSchema.superRefine((candidate, ctx) => {
+      if (state.pendingToolCall?.kind !== 'intent') return;
+      if (!candidate.pendingDisposition) {
+        ctx.addIssue({ code: 'custom', path: ['pendingDisposition'],
+          message: 'Choose resume or new_request for the pending clarification.' });
+      }
+      if (candidate.pendingDisposition === 'resume' &&
+        ['retrieve', 'registered_tool', 'sequence'].includes(candidate.operation) &&
+        !candidate.resolvedRequest?.trim()) {
+        ctx.addIssue({ code: 'custom', path: ['resolvedRequest'],
+          message: 'Provide the complete resolved request before selecting tools.' });
+      }
+    });
     const startedAt = performance.now();
     let validated: { parsed: AgentPlan; raw: unknown; attempts: number };
     try {
       validated = await invokeStructuredOutput({
-        node: initialDecision ? 'router' : 'planner', schemaName: 'planSchema', schema: planSchema,
+        node: initialDecision ? 'router' : 'planner', schemaName: 'planSchema', schema: validationSchema,
         runtime, requestId: state.requestId,
         messages: [new SystemMessage(PLANNER_SYSTEM_PROMPT), new HumanMessage(assessmentPrompt)],
         beforeAttempt: state.consumeLlmCall,

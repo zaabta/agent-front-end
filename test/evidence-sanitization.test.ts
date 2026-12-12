@@ -176,7 +176,7 @@ test('nested masked references restore while high-entropy identifiers remain irr
   assert.match(highEntropy, /REDACTED_SECRET/);
   assert.doesNotMatch(highEntropy, /8f2d9a7c/);
   assert.match(privacy.protectEvidence(
-    { credential: 'classified_secret_fixture' },
+    { credential: 'synthetic-fixture-value' },
     { type: 'object', 'x-sitepilot-security': 'aggregate', properties: {
       credential: { type: 'string', 'x-sitepilot-security': 'secret' },
     } },
@@ -210,13 +210,26 @@ test('SQL aggregate evidence is rendered locally when the external model only re
     } } } },
   };
   const result = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
-    result: { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }], rows: [{ report_count: '200000' }], rowCount: 1, resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } } },
+    result: { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }], rows: [{ report_count: '200000' }], rowCount: 1, sqlReview: { decision: 'accept' }, execution: { status: 'completed' } } },
   'Toplam kaç günlük rapor var?', privacy);
   assert.match(result ?? '', /200\.000/);
   assert.match(result ?? '', /^Report Count:/);
   assert.doesNotMatch(result ?? '', /⟦VALUE:|\[REDACTED\]/);
   assert.ok(privacy.snapshotMetrics().maskedValueCount > 0);
   assert.equal(privacy.snapshotMetrics().unresolvedRequestReferenceCount, 0);
+});
+
+test('SQL renderer produces localized answers for valid empty results', () => {
+  const outputSchema = { type: 'object', properties: { rows: { type: 'array', items: { type: 'object', properties: {
+    report_count: { type: 'integer', 'x-sitepilot-security': 'aggregate' },
+  } } } } };
+  const result = { name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
+    result: { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }], rows: [], rowCount: 0,
+      sqlReview: { decision: 'accept' }, execution: { status: 'completed' } } } as any;
+  const render = (message: string) => renderSqlResult(result, message, createPrivacyGateway());
+  assert.match(render('How many reports matched?') ?? '', /No records matched the conditions/u);
+  assert.match(render('كم عدد التقارير المطابقة؟') ?? '', /لم توجد سجلات تطابق الشروط/u);
+  assert.match(render('Kaç rapor eşleşti?') ?? '', /eşleşen kayıt bulunamadı/u);
 });
 
 test('SQL renderer retains every validated column and handles nulls and malformed row shapes safely', () => {
@@ -230,21 +243,21 @@ test('SQL renderer retains every validated column and handles nulls and malforme
     result: { columns: [
       { name: 'department_name', type: 'string', classification: 'INTERNAL' },
       { name: 'hours', type: 'number', classification: 'AGGREGATE' },
-    ], rows: [{ department_name: 'Operations', hours: '4.5' }, { department_name: 'Engineering', hours: null }], resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } },
+    ], rows: [{ department_name: 'Operations', hours: '4.5' }, { department_name: 'Engineering', hours: null }], sqlReview: { decision: 'accept' }, execution: { status: 'completed' } },
   }, 'Show departments and hours', privacy);
   assert.match(answer ?? '', /1\. Department: Operations; Hours: 4\.50/);
   assert.match(answer ?? '', /2\. Department: Engineering; Hours: No value/);
 
   const malformed = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
-    result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ other: 1 }], resultVerification: { status: 'valid', completeness: 'not_assessed' }, execution: { status: 'completed' } },
+    result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ other: 1 }], sqlReview: { decision: 'accept' }, execution: { status: 'completed' } },
   }, 'Show hours', privacy);
   assert.equal(malformed, undefined);
 
   const possiblyTruncated = renderSqlResult({ name: 'sql_analytics', classification: 'AGGREGATE', outputSchema,
     result: { columns: [{ name: 'hours', type: 'number', classification: 'AGGREGATE' }], rows: [{ hours: '4.5' }],
-      resultVerification: { status: 'valid', completeness: 'not_assessed', possibleTruncation: true }, execution: { status: 'completed' } },
+      sqlReview: { decision: 'accept' }, limitReached: true, execution: { status: 'completed' } },
   }, 'Show hours', privacy);
-  assert.equal(possiblyTruncated, undefined);
+  assert.match(possiblyTruncated ?? '', /Hours: 4\.50/u);
 });
 
 test('schema-typed dates restore with original formatting after model masking', () => {

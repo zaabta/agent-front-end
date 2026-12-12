@@ -1300,24 +1300,14 @@ test('a failed tool followed by respond terminates without a no-progress recover
   assert.equal(result.outcome, 'empty');
 });
 
-test('Agent selects SQL analytics and delivers the database result to Answer Provider', async () => {
+test('Agent renders an accepted SQL analytics result without an answer-model paraphrase', async () => {
   let sqlGenerationPrompt = '';
   let agentPrompt = '';
   let answerPrompt = '';
   let executionCalls = 0;
   const planner: PlannerModel = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: any[]) => {
-      if (schema.shape?.contract) {
-        assert.ok(schema.shape?.contract);
-        return { parsed: { contract: {
-          intentEvidence: 'model_proposed', measures: [],
-          operations: [{ kind: 'count', output: 'report_count', distinctMeasure: null }],
-          dimensions: [], filters: [], periods: [], ordering: [],
-          result: { cardinality: 'scalar', groupKeys: [], requiredOutputs: [
-            { name: 'report_count', type: 'integer', nullable: false },
-          ], emptyRows: 'valid', periodOutputs: [], limit: { rows: 1, intent: 'scalar' } },
-        } } };
-      }
+      if (schema.shape?.decision) return { parsed: { decision: 'accept', issueCodes: [], repairGuidance: null } };
       if (schema.shape?.sql) {
         sqlGenerationPrompt = JSON.stringify(messages);
         return { parsed: { sql: 'SELECT count(*) AS report_count FROM report_assistant.reports LIMIT 1', parameters: [] } };
@@ -1348,7 +1338,7 @@ test('Agent selects SQL analytics and delivers the database result to Answer Pro
       assert.match(sql, /report_assistant\.reports/);
       return { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }],
         rows: [{ report_count: '200000' }], rowCount: 1,
-        resultVerification: { status: 'valid', contractSatisfied: true, completeness: 'complete', answerVerification: 'unverified', empty: false, possibleTruncation: false, rowLimit: 1 } };
+        sqlReview: { decision: 'accept' }, limitReached: false };
     } } as any,
     capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
   });
@@ -1357,11 +1347,12 @@ test('Agent selects SQL analytics and delivers the database result to Answer Pro
   assert.equal(executionCalls, 1);
   assert.match(sqlGenerationPrompt, /Do not use generate_series/);
   assert.match(sqlGenerationPrompt, /If a requested calculation cannot be expressed safely/);
-  assert.notEqual(answerPrompt, '');
-  assert.match(answerPrompt, /natural-language intent was not independently verified/);
+  assert.equal(answerPrompt, '');
   assert.doesNotMatch(answerPrompt, /200000/);
   assert.deepEqual(result.toolsCalled, ['sql_analytics']);
-  assert.equal(result.answer, 'The report count is 200000.');
+  assert.equal(result.answer, 'Report Count: 200,000.');
+  assert.equal(result.outcome, 'success');
+  assert.equal(result.verificationStatus, 'unverified');
 });
 
 test('answer from partial workspace evidence cannot have a successful outcome', async () => {
@@ -1437,7 +1428,7 @@ test('recoverable tool failure receives bounded recovery and evidence completene
   assert.equal(plannerCalls, 2);
   assert.equal(executions, 2);
   assert.equal(result.outcome, 'empty');
-  assert.match(result.answer, /required source was unavailable/i);
+  assert.match(result.answer, /could not complete the requested analysis or retrieve sufficient authorized evidence/i);
 });
 
 test('Planner may request one additional retry only for an explicitly safe upstream status', async () => {
@@ -1837,7 +1828,7 @@ test('upstream failures get a safe answer while auth and permission failures are
         signal: new AbortController().signal,
       });
       assert.equal(result.outcome, 'empty');
-      assert.match(result.answer, /required source was unavailable/i);
+      assert.match(result.answer, /could not complete the requested analysis or retrieve sufficient authorized evidence/i);
     } else {
       await assert.rejects(
         graph.invoke({ message: 'Get overtime totals', history: [], signal: new AbortController().signal }),
