@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools, retryTransientCustomGet } from '../src/agent/tools/backend-tools.js';
-import { SemanticAnalyticsService, validateSemanticDatabaseTarget } from '../src/agent/semantic/semantic-analytics.service.js';
+import { validateAtomicSqlDatabaseTarget } from '../src/agent/semantic/atomic-sql-analytics.service.js';
 import { CustomToolError } from '../src/agent/tools/custom-http-tool.js';
-import { builtinToolSchemas, createAgentToolRegistry } from '../src/agent/tools/tool-registry.js';
+import { builtinToolSchemas, createAgentToolRegistry, sqlAnalyticsEvidence } from '../src/agent/tools/tool-registry.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
 import { decryptCredential, encryptCredential } from '../src/llm-admin/provider-credentials.js';
 
@@ -41,6 +41,31 @@ const dbTool = () => ({
   updatedAt: new Date(0),
   createdBy: 'owner',
   updatedBy: 'owner',
+});
+
+test('SQL analytics evidence preserves validated date formats in its output schema', () => {
+  const evidence = sqlAnalyticsEvidence({ columns: [
+    { name: 'work_date', type: 'string', format: 'date', classification: 'INTERNAL' },
+    { name: 'started_at', type: 'string', format: 'date-time', classification: 'INTERNAL' },
+    { name: 'state', type: 'string', format: 'unexpected', classification: 'INTERNAL' },
+  ] });
+  assert.deepEqual(evidence.outputSchema.properties.rows.items.properties, {
+    work_date: { type: 'string', format: 'date', 'x-sitepilot-security': 'internal' },
+    started_at: { type: 'string', format: 'date-time', 'x-sitepilot-security': 'internal' },
+    state: { type: 'string', 'x-sitepilot-security': 'internal' },
+  });
+});
+
+test('SQL row caps distinguish ordered Top-N from possible truncation', () => {
+  const topN = sqlAnalyticsEvidence({ columns: [], limitReached: true, orderedTopNEligible: true, resultScope: 'requested_top_n' });
+  assert.equal(topN.execution.evidence.completeness, 'complete');
+  assert.equal(topN.execution.evidence.reason, 'intentional_top_n');
+  const possibleTruncation = sqlAnalyticsEvidence({ columns: [], limitReached: true, resultScope: 'all_matching' });
+  assert.equal(possibleTruncation.execution.evidence.completeness, 'not_assessed');
+  assert.equal(possibleTruncation.execution.evidence.reason, 'possible_row_truncation');
+  const allRows = sqlAnalyticsEvidence({ columns: [], limitReached: false, resultScope: 'all_matching' });
+  assert.equal(allRows.execution.evidence.completeness, 'complete');
+  assert.equal(allRows.execution.evidence.intentSatisfied, false);
 });
 const principal = { userId: 'user-1', tenantId: 'tenant-1', authMethod: 'jwt' as const };
 const crmProfile = {
@@ -140,57 +165,14 @@ test('custom JSON Schema rejects missing required arguments before HTTP executio
   assert.equal(executionCount, 0);
 });
 
-test('isolated semantic capability exposes only the generic semantic tools', async () => {
-  const semanticAnalytics = {
-    discover: async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.adamGun', type: 'sum', title: 'Adam-gün', meta: { unit: 'person-days' } }], dimensions: [], segments: [] }] }),
-    query: async (query: any) => ({ query, annotation: { measures: { 'DailyReports.adamGun': { type: 'number', title: 'Adam-gün' } } }, data: [{ 'DailyReports.adamGun': '2' }], execution: { status: 'completed' }, classification: 'AGGREGATE' }),
-    explain: async () => ({ status: 'unsupported' }),
-  };
-  const registry = createAgentToolRegistry({
-    typegraph: {} as any,
-    semanticAnalytics: semanticAnalytics as any,
-    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
-  });
-  const catalog = await registry.catalog(principal);
-  assert.deepEqual(catalog.map(({ id }) => id), ['semantic_discover', 'semantic_query', 'semantic_explain']);
-  assert.ok(catalog.every(({ version, source }) => version === 1 && source === 'semantic'));
-  const result = await registry.execute(
-    { id: 'semantic_query', args: { query: { measures: ['DailyReports.adamGun'] } } },
-    {
-      principal,
-      signal: AbortSignal.timeout(1000),
-      requestId: 'semantic-eval-test',
-      maxContextChars: 1000,
-      catalog,
-      audit: async () => undefined,
-      restore: (value) => value,
-    },
-  );
-  assert.equal(result.status, 'executed');
-  assert.equal((result.result as any).classification, 'AGGREGATE');
-  await assert.rejects(registry.execute(
-    { id: 'semantic_query', args: { query: { measures: ['DailyReports.adamGun'] } } },
-    {
-      principal,
-      signal: AbortSignal.timeout(1000),
-      requestId: 'semantic-no-audit-test',
-      maxContextChars: 1000,
-      catalog,
-      restore: (value) => value,
-    },
-  ), /REGISTERED_TOOL_UNAUTHORIZED/);
-});
-
-test('SQL analytics is registered only when the Atomic service is ready and the semantic capability is enabled', async () => {
+test('SQL analytics is registered only when the Atomic service is ready and enabled', async () => {
   const atomicSqlAnalytics = { isReady: true };
-  const semanticAnalytics = { discover: async () => ({ domains: [] }) } as any;
-  const enabled = createAgentToolRegistry({ typegraph: {} as any, semanticAnalytics, atomicSqlAnalytics: atomicSqlAnalytics as any,
-    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false } });
+  const enabled = createAgentToolRegistry({ typegraph: {} as any, atomicSqlAnalytics: atomicSqlAnalytics as any,
+    capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false } });
   const catalog = await enabled.catalog(principal);
-  assert.ok(catalog.some(({ id }) => id === 'sql_analytics'));
-  assert.ok(!catalog.some(({ id }) => ['semantic_discover', 'semantic_query', 'semantic_explain'].includes(id)));
+  assert.deepEqual(catalog.map(({ id }) => id), ['sql_analytics']);
   const disabled = createAgentToolRegistry({ typegraph: {} as any, atomicSqlAnalytics: atomicSqlAnalytics as any,
-    capabilities: { semanticAnalytics: false, rag: false, mcp: false, customTools: false } });
+    capabilities: { sqlAnalytics: false, rag: false, mcp: false, customTools: false } });
   assert.ok(!(await disabled.catalog(principal)).some(({ id }) => id === 'sql_analytics'));
 });
 
@@ -198,7 +180,7 @@ test('SQL analytics requires a self-contained task and forwards it to the query 
   const atomicSqlAnalytics = { isReady: true };
   let receivedTask: string | undefined;
   const registry = createAgentToolRegistry({ typegraph: {} as any, atomicSqlAnalytics: atomicSqlAnalytics as any,
-    capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false } });
+    capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false } });
   const catalog = await registry.catalog(principal);
   const entry = catalog.find(({ id }) => id === 'sql_analytics')!;
   assert.deepEqual((entry.input as any).required, ['task']);
@@ -216,77 +198,14 @@ test('SQL analytics requires a self-contained task and forwards it to the query 
   assert.equal((result as any).result.execution.evidence.completeness, 'not_assessed');
 });
 
-test('semantic comparison schema follows Cube timeDimension semantics', () => {
-  const schema = builtinToolSchemas.semantic_query.shape.query;
-  assert.equal(schema.safeParse({ timeDimensions: [{
-    dimension: 'DailyReports.reportDate',
-    compareDateRange: [['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30']],
-  }] }).success, true);
-  assert.equal(schema.safeParse({ compareDateRange: [['2026-10-01', '2026-10-31']] }).success, false);
-});
-
-test('Cube HTTP 400 becomes sanitized recoverable semantic query evidence', async () => {
-  const service = new SemanticAnalyticsService() as any;
-  service.server = {};
-  service.secret = 'test-secret';
-  service.databaseName = 'atomic_ai_test';
-  const originalFetch = globalThis.fetch;
-  const requests: Array<{ url: string; body?: any }> = [];
-  globalThis.fetch = async (input: any, init?: any) => {
-    const url = String(input);
-    const body = init?.body ? JSON.parse(init.body).query : undefined;
-    requests.push({ url, body });
-    if (url.endsWith('/meta')) return new Response(JSON.stringify({ cubes: [{
-      name: 'DailyReports',
-      measures: [{ name: 'DailyReports.reportCount', title: 'Report count', type: 'number' }],
-      dimensions: [{ name: 'DailyReports.reportDate', title: 'Report date', type: 'time' }],
-    }] }), { status: 200 });
-    return new Response(JSON.stringify({
-      error: 'Invalid query field timeDimensions[0].compareDateRange for value "2026-11-30"; SELECT secret FROM private_table',
-    }), { status: 400 });
-  };
-  try {
-    const result = await service.query({
-      measures: ['DailyReports.reportCount'],
-      timeDimensions: [{ dimension: 'DailyReports.reportDate', compareDateRange: [
-        ['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30'],
-      ] }],
-    });
-    assert.equal(result.execution.status, 'invalid');
-    assert.equal(result.execution.error.code, 'SEMANTIC_QUERY_INVALID');
-    assert.equal(result.execution.error.fieldPath, 'timeDimensions[0].compareDateRange');
-    assert.doesNotMatch(JSON.stringify(result), /2026-11-30|SELECT secret|private_table/);
-    assert.deepEqual(requests[1]?.body, {
-      measures: ['DailyReports.reportCount'],
-      timeDimensions: [{ dimension: 'DailyReports.reportDate', compareDateRange: [
-        ['2026-10-01', '2026-10-31'], ['2026-11-01', '2026-11-30'],
-      ] }],
-      limit: 20,
-    });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('Cube transport failures become bounded, privacy-safe semantic execution failures', async () => {
-  const service = new SemanticAnalyticsService() as any;
-  service.databaseName = 'atomic_ai_test';
-  service.discover = async () => ({ domains: [{ name: 'DailyReports', measures: [{ name: 'DailyReports.reportCount' }], dimensions: [], segments: [] }] });
-  service.request = async () => { throw new TypeError('private host and credentials'); };
-  const result = await service.query({ measures: ['DailyReports.reportCount'] });
-  assert.equal(result.execution.status, 'failed');
-  assert.equal(result.execution.error.code, 'SEMANTIC_QUERY_UNAVAILABLE');
-  assert.doesNotMatch(JSON.stringify(result), /private host|credentials/);
-});
-
-test('semantic database target requires a configured PostgreSQL host and database', () => {
+test('Atomic SQL database target requires a configured PostgreSQL host and database', () => {
   assert.equal(
-    validateSemanticDatabaseTarget('postgres://reader:secret@localhost/atomic_ai_test?schema=public').searchParams.has('schema'),
+    validateAtomicSqlDatabaseTarget('postgres://reader:secret@localhost/atomic_ai_test?schema=public').searchParams.has('schema'),
     false,
   );
-  assert.throws(() => validateSemanticDatabaseTarget('not a URL'), /SEMANTIC_DATABASE_URL_INVALID/);
-  assert.throws(() => validateSemanticDatabaseTarget('https://localhost/atomic_ai_test'), /SEMANTIC_DATABASE_URL_MUST_USE_POSTGRES/);
-  assert.throws(() => validateSemanticDatabaseTarget('postgres://reader:secret@other/atomic_ai_test'), /SEMANTIC_DATABASE_TARGET_NOT_ALLOWLISTED/);
+  assert.throws(() => validateAtomicSqlDatabaseTarget('not a URL'), /ATOMIC_SQL_DATABASE_URL_INVALID/);
+  assert.throws(() => validateAtomicSqlDatabaseTarget('https://localhost/atomic_ai_test'), /ATOMIC_SQL_DATABASE_URL_MUST_USE_POSTGRES/);
+  assert.throws(() => validateAtomicSqlDatabaseTarget('postgres://reader:secret@other/atomic_ai_test'), /ATOMIC_SQL_DATABASE_TARGET_NOT_ALLOWLISTED/);
 });
 
 test('custom GET retries only temporary upstream failures with a bounded attempt count', async () => {

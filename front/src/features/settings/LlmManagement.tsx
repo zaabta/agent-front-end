@@ -116,7 +116,7 @@ export function LlmManagement() {
   >({});
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [testCapabilities, setTestCapabilities] = useState({ semanticAnalytics: true, rag: false, mcp: false, customTools: false });
+  const [testCapabilities, setTestCapabilities] = useState({ sqlAnalytics: true, rag: false, mcp: false, customTools: false });
   const [testQuestion, setTestQuestion] = useState("");
   const [testResult, setTestResult] = useState<{ answer: string; toolsCalled: string[]; timing: Record<string, number | null> } | null>(null);
   const testAgent = useMutation({
@@ -795,7 +795,7 @@ export function LlmManagement() {
         </div>
         <div className="agent-capability-options" aria-label="Test capabilities">
           {([
-            ["semanticAnalytics", "Semantic Analytics", "Query structured Atomic business data.", BrainCircuit],
+            ["sqlAnalytics", "SQL Analytics", "Query authorized Atomic business data.", BrainCircuit],
             ["rag", "RAG", "Search authorized documents and datasets.", Search],
             ["mcp", "MCP", "Use enabled MCP server integrations.", Activity],
             ["customTools", "Custom Tools", "Use configured custom integrations.", ShieldCheck],

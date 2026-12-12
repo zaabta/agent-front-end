@@ -198,15 +198,19 @@ export function createPrivacyGateway(
       metrics.restorationMs += performance.now() - startedAt;
     }
   };
-  const allowlist = () => allowlistCache ??= [
-    ...new Set([
-      ...protocolValues,
-      ...typedReferences.keys(),
-      ...[...vaults.values()].flatMap((purposes) =>
-        [...purposes].flatMap((vault) => [...(vaultState.get(vault)?.references.values() ?? [])]),
-      ),
-    ]),
-  ];
+  const allowlist = (extra: Iterable<string> = []) => {
+    const base = allowlistCache ??= [
+      ...new Set([
+        ...protocolValues,
+        ...typedReferences.keys(),
+        ...[...vaults.values()].flatMap((purposes) =>
+          [...purposes].flatMap((vault) => [...(vaultState.get(vault)?.references.values() ?? [])]),
+        ),
+      ]),
+    ];
+    const additional = [...extra];
+    return additional.length ? [...new Set([...base, ...additional])] : base;
+  };
   const policyTerms = policyConfig.rules
     .filter((rule) => rule.enabled && rule.action === PRIVACY_ACTION.MASK)
     .flatMap((rule) => rule.terms ?? []);
@@ -448,6 +452,7 @@ export function createPrivacyGateway(
       options: unknown,
       purpose: string,
       snapshot: RuntimeModelSnapshot,
+      trustedMetadata?: { schema: string; capabilities: string; metricUnits: string; businessContext: string },
     ): Promise<T> {
       const privacyStartedAt = performance.now();
       const providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider, snapshot.ollamaUrl));
@@ -467,10 +472,29 @@ export function createPrivacyGateway(
       if (decision.action === PRIVACY_ACTION.BLOCK) {
         blockRequest();
       }
+      if (trustedMetadata && purpose !== 'planner') throw new Error('TRUSTED_METADATA_PURPOSE_NOT_ALLOWED');
       const invocationTerms = new Set(terms);
       const referenceMarkers = new Map<string, string>();
       const markerReferences = new Map<string, string>();
       const inputText = JSON.stringify(input) ?? '';
+      const metadataMarkers = new Map<string, string>();
+      const markerMetadata = new Map<string, string>();
+      const preserveTrustedMetadata = (value: string) => {
+        let result = value;
+        const approvedMetadata = trustedMetadata ? Object.values(trustedMetadata) : [];
+        for (const metadata of [...new Set(approvedMetadata)].filter(Boolean).sort((a, b) => b.length - a.length)) {
+          if (!result.includes(metadata)) continue;
+          let marker = metadataMarkers.get(metadata);
+          if (!marker) {
+            let index = metadataMarkers.size + 1;
+            do { marker = `⟪ICN_TRUSTED_METADATA_${index++}⟫`; } while (inputText.includes(marker) || result.includes(marker));
+            metadataMarkers.set(metadata, marker);
+            markerMetadata.set(marker, metadata);
+          }
+          result = result.replaceAll(metadata, marker);
+        }
+        return result;
+      };
       const protectReferences = (value: string) => value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]+⟧/g, (reference) => {
         if (!isKnownMaskedReference(reference)) return reference;
         let marker = referenceMarkers.get(reference);
@@ -485,6 +509,7 @@ export function createPrivacyGateway(
       });
       const prepare = (value: unknown): unknown => {
         if (typeof value === 'string') {
+          const metadataProtected = preserveTrustedMetadata(value);
           const textDecision = resolvePrivacyDecision(
             PRIVACY_CLASSIFICATION.INTERNAL,
             {
@@ -493,15 +518,15 @@ export function createPrivacyGateway(
               tenantId,
             },
             policyConfig.rules,
-            value,
+            metadataProtected,
           );
           if (textDecision.action === PRIVACY_ACTION.BLOCK) {
             blockRequest();
           }
-          const protectedValue = protectReferences(value);
+          const protectedValue = protectReferences(metadataProtected);
           if (textDecision.action === PRIVACY_ACTION.REDACT && textDecision.matchingTerms.length) {
             metrics.redactedValueCount++;
-            return protectReferences(redact(value, { terms: textDecision.matchingTerms, mask: '[REDACTED]' }));
+            return protectReferences(redact(metadataProtected, { terms: textDecision.matchingTerms, mask: '[REDACTED]' }));
           }
           textDecision.matchingTerms.forEach((term) => invocationTerms.add(term));
           return protectedValue;
@@ -514,17 +539,31 @@ export function createPrivacyGateway(
           );
         return value;
       };
+      const prepared = prepare(input);
       const vault = createVault({
         preset: 'llm',
         enable: ['high_entropy'],
         redactKeys: true,
-        allow: allowlist(),
+        allow: allowlist(markerMetadata.keys()),
         terms: [...invocationTerms],
       });
-      const safe = safelyRedact(prepare(input), vault);
+      const safe = safelyRedact(prepared, vault);
       const normalized = normalizeReferences(safe, addVault(purpose, vault));
+      const restoreMetadataMarkers = (value: unknown): unknown => {
+        if (typeof value === 'string') {
+          let restored = value;
+          for (const [marker, metadata] of markerMetadata) restored = restored.replaceAll(marker, metadata);
+          return restored;
+        }
+        if (Array.isArray(value)) return value.map(restoreMetadataMarkers);
+        if (value && typeof value === 'object')
+          return Object.assign(Object.create(Object.getPrototypeOf(value)), ...Object.entries(value).map(([key, item]) => ({
+            [restoreMetadataMarkers(key) as string]: restoreMetadataMarkers(item),
+          })));
+        return value;
+      };
       metrics.promptProtectionMs += performance.now() - privacyStartedAt;
-      const response = await model.invoke(normalized, options);
+      const response = await model.invoke(restoreMetadataMarkers(normalized), options);
       const restoreMarkers = (value: unknown): unknown => {
         if (typeof value === 'string') {
           let restored = value;

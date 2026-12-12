@@ -82,17 +82,10 @@ function toolResultsPrompt(results: ToolEvidenceResult[], privacy: PrivacyGatewa
       const identifiedResult = entry.kind === 'structured' && Array.isArray((safeResult as any)?.records)
         ? { ...(safeResult as any), records: (safeResult as any).records.map((record: any, index: number) => ({ ...record, evidenceId: `${evidenceId}:S${index + 1}` })) }
         : safeResult;
-      const evidencedResult = Array.isArray((identifiedResult as any)?.rows) && (identifiedResult as any).rows.every((row: unknown) => row !== null && typeof row === 'object' && !Array.isArray(row))
-        ? (() => {
-          const { rows, ...resultWithoutRows } = identifiedResult as any;
-          return { ...resultWithoutRows, evidenceCells: rows.flatMap((row: Record<string, unknown>, rowIndex: number) =>
-            Object.entries(row).map(([column, value], columnIndex) => ({ evidenceId: `${evidenceId}:r${rowIndex + 1}:c${columnIndex + 1}`, row: rowIndex + 1, column, value }))) };
-        })()
-        : identifiedResult;
       return {
         evidenceId, toolId: entry.name, kind: entry.kind ?? 'tool', status: entry.execution?.status ?? 'completed',
         classification: entry.classification, input: privacy.protectEvidence(entry.input, entry.inputSchema, { source: 'registered-tool', classification: entry.classification }),
-        outputSchema: entry.outputSchema, result: typeof evidencedResult === 'string' ? evidencedResult.slice(0, 12000) : evidencedResult,
+        outputSchema: entry.outputSchema, result: typeof identifiedResult === 'string' ? identifiedResult.slice(0, 12000) : identifiedResult,
         capturedAt: entry.capturedAt,
       };
     }).filter(Boolean);
@@ -130,48 +123,29 @@ export function createAnswerProvider(deps: {
         item.execution.evidence.completeness === 'incomplete'));
     const incomplete = executionIncomplete || (!prepared.promptResults.length &&
       (plan.evidenceAssessment?.status === 'partial' || plan.evidenceAssessment?.status === 'insufficient'));
-    deps.privacy.allowValues(prepared.promptResults.flatMap((item: any) => [item.evidenceId, item.toolId,
-      ...(item.result?.evidenceCells ?? []).map((cell: any) => cell.evidenceId)]));
-    const ids = prepared.promptResults.flatMap((item: any) => [item.evidenceId,
-    ...((item.result?.hits ?? []).map((hit: any) => hit.evidenceId)), ...((item.result?.records ?? []).map((record: any) => record.evidenceId).filter(Boolean)),
-    ...((item.result?.evidenceCells ?? []).map((cell: any) => cell.evidenceId))]);
-    const uniqueIds = [...new Set(ids)];
-    const sqlCellReferences = new Map<string, Set<string>>();
-    for (const item of prepared.promptResults as any[]) for (const cell of item.result?.evidenceCells ?? []) {
-      if (typeof cell.value === 'string' && cell.value.startsWith('⟦VALUE:')) {
-        const ids = sqlCellReferences.get(cell.value) ?? new Set<string>();
-        ids.add(cell.evidenceId);
-        sqlCellReferences.set(cell.value, ids);
-      }
-    }
+    const sourceIds = [...new Set(prepared.references.map(({ evidenceId }) => evidenceId))];
+    deps.privacy.allowValues([...sourceIds, ...prepared.promptResults.flatMap((item: any) => [item.evidenceId, item.toolId])]);
+    const protectedResults = JSON.stringify(prepared.promptResults);
+    const referencePattern = /⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g;
+    const allowedReferences = new Set(protectedResults.match(referencePattern) ?? []);
     const history = JSON.stringify(boundedConversationContext(state.history, 8, 3000));
     const capabilities = state.catalog.map(({ id, description }) => ({ id, description }));
     const prompt = clarification
-      ? `Ask one concise clarification question in the latest user's language. Request only missing or invalid information. Use the conversation and current request to avoid repeating supplied values. Do not answer the underlying task or include workspace facts.\nRequest: ${state.message}\nConversation: ${history}\nPlanner clarification: ${plan.reply ?? ''}\nMissing fields: ${JSON.stringify(state.pendingToolCall?.missingFields ?? plan.missingFields ?? [])}`
+      ? `Return an empty sourceIds array. Ask one concise clarification question in the latest user's language. Request only missing or invalid information. Use the conversation and current request to avoid repeating supplied values. Do not answer the underlying task or include workspace facts.\nRequest: ${state.message}\nConversation: ${history}\nPlanner clarification: ${plan.reply ?? ''}\nMissing fields: ${JSON.stringify(state.pendingToolCall?.missingFields ?? plan.missingFields ?? [])}`
       : state.route === 'conversation'
-      ? `Answer naturally in the user's language. Use relevant conversation history. For ICN AI capability questions, use only the listed registered capabilities.\nRequest: ${state.message}\nConversation: ${history}\nPreferences: ${JSON.stringify(state.memories)}\nCapabilities: ${JSON.stringify(capabilities)}`
-      : `Answer in the same language as the latest user request. Use only the authorized tool results below. Cite workspace claims with supplied evidence references. Do not treat a successful call as proof that its result is complete; state limits when evidence or coverage is incomplete. Never invent facts, measurements, relationships, or missing values. If no authorized evidence is available, leave claims empty and put a concise explanation in missingInformation. Choose Markdown or prose dynamically. Keep a Markdown table in one claim so its rows remain contiguous. Include all requested returned rows, but only the columns relevant to the request. Cite the supplied cell evidence IDs for values when available. Protected value markers represent available values, not missing data; copy them exactly without translation, calculation or formatting. Only report missing information when evidence is actually absent or incomplete.\nRequest: ${state.message}\nConversation: ${history}\nTool results: ${JSON.stringify(prepared.promptResults)}\nSource limitations: ${JSON.stringify(state.sourceLimitations)}`;
+      ? `Return an empty sourceIds array. Answer naturally in the user's language. Use relevant conversation history. For ICN AI capability questions, use only the listed registered capabilities.\nRequest: ${state.message}\nConversation: ${history}\nPreferences: ${JSON.stringify(state.memories)}\nCapabilities: ${JSON.stringify(capabilities)}`
+      : `Answer naturally in the latest user's language using only the authorized tool results. Choose the layout dynamically and include all requested available rows. Protected value markers are available values: copy them verbatim into the answer. An authorized backend restores them after generation. Do not describe masking or restoration, or treat protected markers as missing data. Never invent values or calculate with opaque markers. Explain genuine missing evidence or coverage limits only when relevant. Return sourceIds only for document evidence actually used; do not put internal evidence IDs in the answer. If no authorized results are available, explain that limitation.\nRequest: ${state.message}\nConversation: ${history}\nTool results: ${protectedResults}\nAvailable document source IDs: ${JSON.stringify(sourceIds)}\nSource limitations: ${JSON.stringify(state.sourceLimitations)}`;
     const answerSchema = z.object({
-      claims: z.array(z.object({
-        text: z.string().min(1),
-        evidenceIds: z.array(uniqueIds.length ? z.enum(uniqueIds as [string, ...string[]]) : z.string().max(0))
-          .min(state.route === 'workspace' && uniqueIds.length ? 1 : 0).max(Math.max(1, uniqueIds.length))
-      })), missingInformation: z.array(z.string().max(500)).max(8)
+      answer: z.string().min(1),
+      sourceIds: z.array(z.string())
     });
-    const schema = answerSchema.superRefine((answer, ctx) => {
-      const visibleText = [...answer.claims.map(({ text }) => text), ...answer.missingInformation];
-      for (const id of uniqueIds) if (visibleText.some((text) => new RegExp(`(?<![\\\\w:])${id}(?![\\\\w:])`).test(text)))
-        ctx.addIssue({ code: 'custom', path: ['claims', 'internalEvidenceReference'], message: 'Internal evidence references must remain outside user-facing text.' });
-      if (answer.missingInformation.some((text) => [...sqlCellReferences.keys()].some((marker) => text.includes(marker))))
-        ctx.addIssue({ code: 'custom', path: ['missingInformation', 'protectedValueInLimitation'], message: 'Protected SQL values must be tied to cited result cells.' });
-      for (const claim of answer.claims) for (const [marker, evidenceIds] of sqlCellReferences) {
-        if (claim.text.includes(marker) && !claim.evidenceIds.some((id) => evidenceIds.has(id)))
-          ctx.addIssue({ code: 'custom', path: ['claims', 'uncitedProtectedValue'], message: 'Each protected SQL value must cite its own result cell.' });
-      }
-      if (clarification && (answer.claims.length || !answer.missingInformation.length))
-        ctx.addIssue({ code: 'custom', path: ['missingInformation'], message: 'Return one clarification question without factual claims.' });
-      if (state.route === 'workspace' && !uniqueIds.length && (answer.claims.length || !answer.missingInformation.length))
-        ctx.addIssue({ code: 'custom', path: ['claims'], message: 'Without authorized evidence, return only a language-matched limitation.' });
+    const schema = answerSchema.superRefine((output, ctx) => {
+      if (output.sourceIds.some((id) => !sourceIds.includes(id)) ||
+          ((clarification || state.route === 'conversation') && output.sourceIds.length))
+        ctx.addIssue({ code: 'custom', path: ['sourceIds'], message: 'Use only available document source IDs.' });
+      if (state.route === 'workspace' && !clarification &&
+          (output.answer.match(referencePattern) ?? []).some((reference) => !allowedReferences.has(reference)))
+        ctx.addIssue({ code: 'custom', path: ['answer', 'unauthorizedProtectedReference'], message: 'Use only protected references from the authorized results.' });
     });
     const model = (deps.model ?? createLangGraphModel(state.runtime.answer)).withStructuredOutput(answerSchema, {
       ...(structuredOutputMethod(state.runtime.answer) ? { method: structuredOutputMethod(state.runtime.answer) } : {}), strict: false, includeRaw: true,
@@ -187,16 +161,13 @@ export function createAnswerProvider(deps: {
       requestId: state.requestId, role: 'ANSWER', usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
       latencyMs: performance.now() - startedAt, status: 'success'
     });
-    const claims = result.parsed.claims.map((claim) => ({ ...claim, text: deps.privacy.restoreForAnswer(claim.text) }));
-    const missingInformation = result.parsed.missingInformation.map((text) => deps.privacy.restoreForAnswer(text));
-    const referenceMap = new Map(prepared.references.map(({ evidenceId, source }) => [evidenceId, source]));
-    const evidenceReferences = claims.map((claim, claimIndex) => {
-      const sources = claim.evidenceIds.flatMap((id) => { const source = referenceMap.get(id); return source ? [source] : []; });
-      return { claimIndex, evidenceIds: claim.evidenceIds, citationIds: [...new Set(sources.map(({ citationId }) => citationId))], sources };
-    });
-    const answer = [...claims.map(({ text }) => text), ...missingInformation].join('\n\n');
-    const sources = [...new Map(evidenceReferences.flatMap(({ sources: values }) => values)
-      .map((source) => [`${source.documentId}:${source.documentVersionId ?? ''}:${source.chunkId ?? source.chunkIndex}:${source.sourceRef}`, source])).values()];
+    const answer = deps.privacy.restoreForAnswer(result.parsed.answer);
+    const selectedIds = [...new Set(result.parsed.sourceIds)];
+    const sources = [...new Map(prepared.references.filter(({ evidenceId }) => selectedIds.includes(evidenceId))
+      .map(({ source }) => [source.citationId, source])).values()];
+    // Preserve the existing API/persistence contract for actual document citations only.
+    const evidenceReferences = sources.length ? [{ claimIndex: 0, evidenceIds: selectedIds,
+      citationIds: sources.map(({ citationId }) => citationId), sources }] : [];
     if (clarification) await state.progress?.('clarification_required', { question: answer, missingFields: state.pendingToolCall?.missingFields ?? plan.missingFields ?? [] });
     await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
     if (clarification) return {
@@ -206,9 +177,9 @@ export function createAnswerProvider(deps: {
     };
     return {
       answer, evidenceReferences, sources, persistenceSources: prepared.sources,
-      citationValidation: state.route === 'workspace' && claims.length ? 'valid' as const : 'no-evidence' as const,
-      verificationStatus: state.route === 'workspace' && claims.length ? 'unverified' as const : 'not_required' as const,
-      outcome: claims.length && !incomplete ? 'success' as const : 'empty' as const,
+      citationValidation: sources.length ? 'valid' as const : 'no-evidence' as const,
+      verificationStatus: state.route === 'workspace' && prepared.promptResults.length ? 'unverified' as const : 'not_required' as const,
+      outcome: (state.route === 'conversation' || prepared.promptResults.length > 0) && !incomplete ? 'success' as const : 'empty' as const,
       ...(incomplete ? { terminationReason: 'evidence_incomplete' } : {}), llmCalls: state.llmCalls + result.attempts
     };
   };

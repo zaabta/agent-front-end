@@ -40,7 +40,7 @@ interface AgentBody {
   conversationId?: string;
 }
 
-type AgentCapabilities = { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
+type AgentCapabilities = { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
 
 @Controller('api/agent')
 @ApiTags('agent and conversations')
@@ -82,7 +82,7 @@ export class AgentController {
   async test(@Body() body: AgentBody & { capabilities?: AgentCapabilities }, @CurrentPrincipal() principal: AuthPrincipal) {
     const { message } = this.validateBody(body, false);
     const capabilities = body?.capabilities;
-    if (!capabilities || !['semanticAnalytics', 'rag', 'mcp', 'customTools'].every((key) => typeof capabilities[key as keyof AgentCapabilities] === 'boolean'))
+    if (!capabilities || !['sqlAnalytics', 'rag', 'mcp', 'customTools'].every((key) => typeof capabilities[key as keyof AgentCapabilities] === 'boolean'))
       throw new BadRequestException('INVALID_AGENT_CAPABILITIES');
     try {
       return await this.agent.test(message, capabilities, principal);

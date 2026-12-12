@@ -213,7 +213,7 @@ beforeEach(() => {
     authenticated: true,
     statusCode: 200,
   });
-  apiMocks.testAgent.mockResolvedValue({ answer: "200000", toolsCalled: ["semantic_discover", "semantic_query"], timing: { totalMs: 15 }, sources: [], evidenceReferences: [], citationValidation: "no-evidence", conversationId: "test-session" });
+  apiMocks.testAgent.mockResolvedValue({ answer: "200000", toolsCalled: ["sql_analytics"], timing: { totalMs: 15 }, sources: [], evidenceReferences: [], citationValidation: "no-evidence", conversationId: "test-session" });
 });
 afterEach(() => cleanup());
 
@@ -241,7 +241,7 @@ describe("LLM settings", () => {
     fireEvent.change(await screen.findByLabelText("Test question"), { target: { value: "Toplam kaç günlük raporumuz var?" } });
     fireEvent.click(screen.getByRole("button", { name: "Run test" }));
     expect(await screen.findByText("200000")).toBeInTheDocument();
-    await waitFor(() => expect(apiMocks.testAgent).toHaveBeenCalledWith("Toplam kaç günlük raporumuz var?", { semanticAnalytics: true, rag: false, mcp: false, customTools: false }));
+    await waitFor(() => expect(apiMocks.testAgent).toHaveBeenCalledWith("Toplam kaç günlük raporumuz var?", { sqlAnalytics: true, rag: false, mcp: false, customTools: false }));
   });
   it("shows backend models and usage values while keeping provider secrets out of the UI", async () => {
     apiMocks.llmProviders.mockResolvedValue([

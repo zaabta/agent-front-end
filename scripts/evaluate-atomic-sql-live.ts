@@ -7,10 +7,9 @@ import { resolveRuntimeModels, modelForRole } from '../src/llm-admin/runtime-mod
 import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
 import { loadPrivacyPolicyConfig } from '../src/privacy/privacy-policies.js';
 import { AtomicSqlAnalyticsService } from '../src/agent/semantic/atomic-sql-analytics.service.js';
-import { validateSemanticDatabaseTarget, assertRestrictedSemanticDatabaseRole } from '../src/agent/semantic/semantic-analytics.service.js';
+import { validateAtomicSqlDatabaseTarget, assertRestrictedAtomicSqlDatabaseRole } from '../src/agent/semantic/atomic-sql-analytics.service.js';
 import { createAgentToolRegistry, sqlAnalyticsEvidence } from '../src/agent/tools/tool-registry.js';
-import { createEvidencePackage } from '../src/agent/graph/evidence.js';
-import { renderDeterministicAnswer } from '../src/agent/graph/answer-strategies.js';
+import { createAnswerProvider } from '../src/agent/graph/answer-provider.js';
 import { runAtomicSqlQuestion } from '../src/agent/semantic/atomic-sql-agent.js';
 import type { AuthPrincipal } from '../src/auth/auth.types.js';
 
@@ -37,8 +36,8 @@ function numeric(value: unknown) { return Number(typeof value === 'bigint' ? val
 async function main() {
   if (process.env.NODE_ENV === 'production') throw new Error('LIVE_SQL_ACCEPTANCE_DISABLED_IN_PRODUCTION');
   if (!config.semanticDatabaseUrl) throw new Error('ATOMIC_SEMANTIC_DATABASE_URL_REQUIRED');
-  const target = validateSemanticDatabaseTarget(config.semanticDatabaseUrl).toString();
-  await assertRestrictedSemanticDatabaseRole(target, 'atomic_ai_test');
+  const target = validateAtomicSqlDatabaseTarget(config.semanticDatabaseUrl).toString();
+  await assertRestrictedAtomicSqlDatabaseRole(target, 'atomic_ai_test');
   const atomic = new AtomicSqlAnalyticsService();
   await atomic.onModuleInit();
   const app = new PrismaService();
@@ -47,6 +46,7 @@ async function main() {
   try {
     const runtime = await resolveRuntimeModels(app);
     const plannerRuntime = modelForRole(runtime, 'PLANNER');
+    const answerRuntime = modelForRole(runtime, 'ANSWER');
     console.info(JSON.stringify({ event: 'atomic_sql_runtime_model', provider: plannerRuntime.provider, model: plannerRuntime.model }));
     const referenceValues: number[] = [];
     for (let index = 0; index < references.length; index++) {
@@ -84,7 +84,7 @@ async function main() {
     const registry = createAgentToolRegistry({
       typegraph: {} as any,
       atomicSqlAnalytics: atomic,
-      capabilities: { semanticAnalytics: true, rag: false, mcp: false, customTools: false },
+      capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false },
     });
     const catalog = principal ? await registry.catalog(principal) : [];
     if (principal && !catalog.some(({ id }) => id === 'sql_analytics')) throw new Error('SQL_ANALYTICS_TOOL_NOT_REGISTERED');
@@ -112,15 +112,18 @@ async function main() {
         } }); },
         restore: (value, schema) => privacy.restoreForTool(value, schema),
         runSqlAnalytics: run,
-      }) : { status: 'executed' as const, answerStrategy: 'sql-analytics', result: sqlAnalyticsEvidence(await run()) };
+      }) : { status: 'executed' as const, result: { ...sqlAnalyticsEvidence(await run()), scope: {
+        tenantId: 'isolated-sql-test', userId: 'isolated-sql-test',
+      } } };
       assert.equal(execution.status, 'executed', `isolated SQL execution ${index + 1}`);
-      const packageValue = createEvidencePackage({ requestId, scope: {
-        tenantId: principal?.tenantId ?? 'isolated-sql-test', ...(principal ? { userId: principal.userId } : {}),
-      },
-        toolResults: [execution.result], history: [] });
-      const answer = renderDeterministicAnswer(execution.answerStrategy, packageValue.items, privacy, questions[index]);
-      assert.equal(answer?.outcome, 'success', `authorized answer rendering ${index + 1}`);
-      const text = answer!.claims.map(({ text }) => text).join('\n');
+      const answer = await createAnswerProvider({ privacy })({
+        route: 'workspace', message: questions[index]!, history: [], memories: [], catalog,
+        toolResults: [execution.result], principal: principal ?? { userId: 'isolated-sql-test', tenantId: 'isolated-sql-test', authMethod: 'jwt' },
+        signal, requestId, runtime: { answer: answerRuntime }, sourceLimitations: [], pendingToolCall: null,
+        llmCalls: generationCalls, startedAt: requestStarted,
+      } as any);
+      assert.equal(answer.outcome, 'success', `dynamic answer generation ${index + 1}`);
+      const text = answer.answer;
       const resultValues = (execution.result.result as { rows: Array<Record<string, unknown>> }).rows;
       const resultNumber = numeric(resultValues[0] && Object.values(resultValues[0])[0]);
       generatedResult = resultNumber;
@@ -133,7 +136,7 @@ async function main() {
       const metrics = privacy.snapshotMetrics();
       console.info(JSON.stringify({ event: 'atomic_sql_live_acceptance', requestId, questionIndex: index + 1,
         tool: principal ? 'sql_analytics' : 'sql_analytics_direct_isolation', authorization: principal ? 'verified' : 'not_tested',
-        executionStatus: 'completed', evidenceItems: packageValue.items.length,
+        executionStatus: 'completed',
         referenceResult: referenceValue, generatedResult: resultNumber, acceptanceExpected: expected[index],
         acceptanceExpectedMatched: resultNumber === expected[index], finalAnswer: text,
         generationCalls, executionDurationMs: Math.round(performance.now() - requestStarted),

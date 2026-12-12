@@ -3,7 +3,6 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 import { config } from './config.js';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-import { SemanticAnalyticsService } from './agent/semantic/semantic-analytics.service.js';
 
 async function main() {
   if (!config.companyWorkspaceId) {
@@ -32,9 +31,6 @@ async function main() {
     SwaggerModule.setup('api/docs', app, SwaggerModule.createDocument(app, swaggerConfig));
   }
   app.enableShutdownHooks();
-  const semanticAnalytics = app.get(SemanticAnalyticsService);
-  await semanticAnalytics.initialize();
-  await semanticAnalytics.mount(app.getHttpAdapter().getInstance());
   await app.init();
   await app.listen(config.port, config.apiHost);
   console.log(`ICN AI API listening on ${config.apiHost}:${config.port}`);

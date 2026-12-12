@@ -55,6 +55,14 @@ test('accepts safe parameterized aggregates, CTEs, and verified joins', async ()
   assert.deepEqual(result.columns.map(({ name }) => name), ['year', 'hours']);
   assert.equal(result.columns[1]?.classification, 'AGGREGATE');
   assert.equal(result.limit, 20);
+  assert.equal(result.hasOrdering, true);
+});
+
+test('result ordering is exposed for Top-N intent checks', async () => {
+  const ranked = await validate('SELECT d.name AS department FROM public.departments d ORDER BY d.name LIMIT 10');
+  const bounded = await validate('SELECT d.name AS department FROM public.departments d LIMIT 10');
+  assert.equal(ranked.hasOrdering, true);
+  assert.equal(bounded.hasOrdering, false);
 });
 
 test('rejects multiple statements, DML CTEs, unapproved relations, and unsafe joins', async () => {
@@ -65,6 +73,23 @@ test('rejects multiple statements, DML CTEs, unapproved relations, and unsafe jo
   const query = 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f JOIN public.personnel p ON f.personnel_id = p.id LIMIT 1';
   await assert.rejects(validate(query, [], []), { code: 'SQL_JOIN_RELATIONSHIP_NOT_VERIFIED' });
   assert.equal((await validate(query, [], getApprovedSqlRelationships())).columns[0]?.classification, 'AGGREGATE');
+});
+
+test('distinguishes unqualified, unapproved, and unavailable physical relations while allowing unqualified CTEs', async () => {
+  await assert.rejects(validate('SELECT count(*) AS n FROM fm_monthly_records f LIMIT 1'), { code: 'SQL_SCHEMA_REQUIRED' });
+  await assert.rejects(validate('SELECT count(*) AS n FROM public.unknown_relation r LIMIT 1'), { code: 'SQL_RELATION_NOT_ALLOWED' });
+  const catalogWithoutFm = Object.fromEntries(Object.entries(schema).filter(([name]) => name !== 'public.fm_monthly_records'));
+  await assert.rejects(validateAtomicSql('SELECT count(*) AS n FROM public.fm_monthly_records f LIMIT 1', [], catalogWithoutFm),
+    { code: 'SQL_RELATION_NOT_IN_CATALOG' });
+  const cte = await validate('WITH totals AS (SELECT count(*) AS n FROM public.fm_monthly_records f) SELECT t.n AS n FROM totals t LIMIT 1');
+  assert.equal(cte.columns[0]?.name, 'n');
+});
+
+test('preserves date and timestamp formats in validated SQL projections', async () => {
+  const date = await validate('SELECT r.report_date AS report_date FROM report_assistant.reports r LIMIT 1');
+  assert.equal(date.columns[0]?.format, 'date');
+  const timestamp = await validate('SELECT date_trunc($1, r.report_date) AS month_start FROM report_assistant.reports r LIMIT 1', ['month']);
+  assert.equal(timestamp.columns[0]?.format, 'date-time');
 });
 
 test('allows only the declared report-view UUID-to-text join and direction', async () => {
@@ -100,8 +125,9 @@ test('preserves privacy boundaries for protected identifiers', async () => {
 
 test('blocks unsafe functions, literals, wildcards, casts, and window references to personal data', async () => {
   await assert.rejects(validate('SELECT pg_sleep($1) AS result FROM public.departments d LIMIT 1', ['10']), { code: 'SQL_FUNCTION_NOT_ALLOWED' });
-  await assert.rejects(validate("SELECT d.name AS name FROM public.departments d WHERE d.name = 'ops' LIMIT 1"), { code: 'SQL_LITERAL_OR_STAR_NOT_ALLOWED' });
-  await assert.rejects(validate('SELECT d.* AS row_data FROM public.departments d LIMIT 1'), { code: 'SQL_LITERAL_OR_STAR_NOT_ALLOWED' });
+  await assert.rejects(validate("SELECT d.name AS name FROM public.departments d WHERE d.name = 'ops' LIMIT 1"), (error: any) =>
+    error.code === 'SQL_LITERAL_NOT_ALLOWED' && error.astNodeType === 'A_Const' && typeof error.fieldPath === 'string');
+  await assert.rejects(validate('SELECT d.* AS row_data FROM public.departments d LIMIT 1'), { code: 'SQL_WILDCARD_NOT_ALLOWED' });
   await assert.rejects(validate('SELECT d.name::regclass AS name FROM public.departments d LIMIT 1'), { code: 'SQL_CAST_NOT_ALLOWED' });
   await assert.rejects(validate('SELECT row_number() OVER (PARTITION BY f.personnel_id ORDER BY f.year) AS rank FROM public.fm_monthly_records f LIMIT 10'), { code: 'SQL_PERSONAL_GROUPING_NOT_ALLOWED' });
   const window = await validate('SELECT row_number() OVER (ORDER BY f.year) AS rank FROM public.fm_monthly_records f LIMIT 10');

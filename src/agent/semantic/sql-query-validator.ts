@@ -13,6 +13,7 @@ export type ValidatedSql = {
   sql: string;
   parameters: SqlParameter[];
   limit: number;
+  hasOrdering: boolean;
   columns: Array<{ name: string; type: string; format?: string; classification: 'INTERNAL' | 'AGGREGATE' }>;
 };
 export type SqlStructureSummary = {
@@ -63,7 +64,6 @@ const ALLOWED_RELATIONS = new Set<string>(ATOMIC_SQL_RELATIONS);
 const VERIFIED_JOINS = new Map([
   [pair('report_assistant.reports.id', 'public.daily_reports.id'), { cardinality: 'many-to-one', many: 'report_assistant.reports', one: 'public.daily_reports', castToTextOrigin: 'public.daily_reports.id' }],
   [pair('public.daily_reports.department_id', 'public.departments.id'), { many: 'public.daily_reports', one: 'public.departments', cardinality: 'many-to-one' }],
-  [pair('public.fm_monthly_records.department_name', 'public.departments.name'), { many: 'public.fm_monthly_records', one: 'public.departments', cardinality: 'many-to-one' }],
   [pair('public.fm_monthly_records.personnel_id', 'public.personnel.id'), { many: 'public.fm_monthly_records', one: 'public.personnel', cardinality: 'many-to-one' }],
   [pair('public.attendance_devamsiz_deliveries.run_id', 'public.attendance_devamsiz_runs.id'), { many: 'public.attendance_devamsiz_deliveries', one: 'public.attendance_devamsiz_runs', cardinality: 'many-to-one' }],
   [pair('public.attendance_devamsiz_deliveries.recipient_id', 'public.attendance_notification_recipients.id'), { many: 'public.attendance_devamsiz_deliveries', one: 'public.attendance_notification_recipients', cardinality: 'many-to-one' }],
@@ -78,9 +78,8 @@ export function getAtomicSqlCapabilities(relationships: readonly SqlRelationship
     relationships,
     restrictions: ['No set operations (UNION, INTERSECT, EXCEPT)', 'No recursive CTEs',
       'No cast modifiers or array casts', 'Bind expression constants', 'No unverified joins', 'No expression subqueries; use CTEs', 'Join keys must be direct columns except the exact UUID-to-text cast declared by a verified relationship; right key must retain proven uniqueness', 'No source column alias lists or lateral subqueries',
-      'Protected keys may be grouped in internal CTEs but not in final grouping, filters or window definitions',
+      'Protected keys may be grouped in internal CTEs and tested with direct IS NOT NULL predicates; never project them in final output or use them in other filters or window definitions',
       'Use selectable category labels for window partitions; use conditional aggregates on nonprotected fields for internal identity cohorts',
-      'Grouped CTEs can prove composite uniqueness when every grouping expression is projected. For cross-domain monthly joins use FM year and month and report date_part($unit, report_date), with bound year/month units, grouped separately by department, year and month. Join on all three keys, FM on the left. Never join on month alone.',
       'Every projection including CTE projections requires an explicit alias'],
   };
 }
@@ -136,10 +135,11 @@ export async function validateAtomicSql(
       visitedNodes++;
       if (visitedNodes > MAX_AST_NODES) fail('SQL_AST_NODE_LIMIT_EXCEEDED');
       if (kind === 'ColumnRef') {
-        if (node.fields?.some((field: unknown) => oneNode(field)?.[0] === 'A_Star')) fail('SQL_LITERAL_OR_STAR_NOT_ALLOWED', fieldPath, 'A_Star');
+        if (node.fields?.some((field: unknown) => oneNode(field)?.[0] === 'A_Star')) fail('SQL_WILDCARD_NOT_ALLOWED', fieldPath, 'A_Star');
         return resolveColumn(node, scope, outputAliases);
       }
-      if (kind === 'A_Star' || kind === 'A_Const') fail('SQL_LITERAL_OR_STAR_NOT_ALLOWED', fieldPath, kind);
+      if (kind === 'A_Star') fail('SQL_WILDCARD_NOT_ALLOWED', fieldPath, kind);
+      if (kind === 'A_Const') fail('SQL_LITERAL_NOT_ALLOWED', fieldPath, kind);
       if (kind === 'ParamRef') {
         const index = Number(node.number);
         if (!Number.isInteger(index) || index < 1 || index > parameters.length) fail('SQL_PARAMETER_REFERENCE_INVALID');
@@ -246,7 +246,7 @@ export async function validateAtomicSql(
     scope.outputOrigins = new Map(names.map((name, index) => [name, expressionOrigins(targetList[index]!.ResTarget.val, scope)]));
     if (select.whereClause !== undefined) {
       visitExpression(select.whereClause, scope, new Set(), depth + 1);
-      if (expressionHasProtectedOrigin(select.whereClause, scope, aliases)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED', 'whereClause', 'WhereClause');
+      if (hasForbiddenProtectedFilter(select.whereClause, scope)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED', 'whereClause', 'WhereClause');
     }
     if (select.havingClause !== undefined) {
       visitExpression(select.havingClause, scope, aliases, depth + 1);
@@ -309,7 +309,11 @@ export async function validateAtomicSql(
     }
     return {
       directColumns, uniqueColumns, uniqueKeys, periodKeys,
-      columns: new Map(names.map((name, index) => [name, expressionOrigins(targetList[index]!.ResTarget.val, scope)])),
+      columns: new Map(names.map((name, index) => {
+        const value = targetList[index]!.ResTarget.val;
+        const origins = expressionOrigins(value, scope);
+        return [name, isAuthorizedIdentityAggregate(value, origins, scope) ? new Set<string>() : origins];
+      })),
       types: new Map(names.map((name, index) => [name, inferType(targetList[index]!.ResTarget.val, scope, schema)])),
       classifications: new Map(names.map((name, index) => [name, expressionClassification(targetList[index]!.ResTarget.val, scope)])),
       relations: new Set(sources.flatMap((source) => [...(source.relations ?? [])])),
@@ -332,7 +336,7 @@ export async function validateAtomicSql(
     };
   });
   if (finalResultLimit === undefined) fail('SQL_RESULT_LIMIT_REQUIRED');
-  return { sql, parameters, limit: finalResultLimit, columns };
+  return { sql, parameters, limit: finalResultLimit, hasOrdering: Array.isArray(root.SelectStmt.sortClause) && root.SelectStmt.sortClause.length > 0, columns };
 
   function readFrom(value: unknown, scope: Scope, depth: number): Source {
     if (depth > MAX_AST_DEPTH) fail('SQL_AST_DEPTH_EXCEEDED');
@@ -352,12 +356,14 @@ export async function validateAtomicSql(
         return reference;
       }
       const relation = `${node.schemaname ?? ''}.${tableName}`;
+      if (!node.schemaname) fail('SQL_SCHEMA_REQUIRED', safePath(tableName));
+      if (!ALLOWED_RELATIONS.has(relation)) fail('SQL_RELATION_NOT_ALLOWED', safePath(relation));
       const metadata = schema[relation];
-      if (!node.schemaname || !ALLOWED_RELATIONS.has(relation) || !metadata) fail('SQL_RELATION_NOT_ALLOWED', safePath(relation));
+      if (!metadata) fail('SQL_RELATION_NOT_IN_CATALOG', safePath(relation));
       const columns = new Map(Object.entries(metadata.columns).map(([name]) => [name, new Set([`${relation}.${name}`])]));
       const types = new Map(Object.entries(metadata.columns).map(([name, column]) => [name, {
         type: /date|timestamp/i.test(column.type) ? 'string' : /int|numeric|decimal|real|double/i.test(column.type) ? 'number' : /bool/i.test(column.type) ? 'boolean' : 'string',
-        ...( /date|timestamp/i.test(column.type) ? { format: 'date-time' } : {}),
+        ...(column.type.toLowerCase() === 'date' ? { format: 'date' } : /timestamp/i.test(column.type) ? { format: 'date-time' } : {}),
       }]));
       const uniqueColumns = new Set<string>();
       for (const rule of relationships) for (const origin of rule.columns.split('=')) {
@@ -403,13 +409,12 @@ export async function validateAtomicSql(
         if (rule?.cardinality === 'many-to-one' && rule.castToTextOrigin) fail('SQL_JOIN_PREDICATE_NOT_ALLOWED', 'usingClause', 'JoinExpr');
         relationshipPairs.push(usingPair);
       }
-      const composite = node.quals && !node.usingClause?.length && compositePeriodJoin(node.quals, joined, leftScope, rightScope, left, right, node.jointype);
-      if (node.quals && !composite) {
+      if (node.quals) {
         const pairs = joinEqualityPairs(node.quals, joined, leftScope, rightScope);
         if (!pairs?.length) fail('SQL_JOIN_PREDICATE_NOT_ALLOWED', 'quals', 'JoinExpr');
         relationshipPairs.push(...pairs);
       }
-      if (!composite && (!relationshipPairs.length || relationshipPairs.some(([a, b]) => !verifiedJoins.has(pair(a, b)))))
+      if (!relationshipPairs.length || relationshipPairs.some(([a, b]) => !verifiedJoins.has(pair(a, b))))
         fail('SQL_JOIN_RELATIONSHIP_NOT_VERIFIED', 'quals', 'JoinExpr');
       for (const [a, b] of relationshipPairs) {
         assertJoinCardinality(a, b, node.jointype, left, right);
@@ -440,12 +445,26 @@ export async function validateAtomicSql(
   function expressionHasProtectedOrigin(value: unknown, scope: Scope, outputAliases = new Set<string>()) {
     return [...expressionOrigins(value, scope, outputAliases)].some(isProtectedOrigin);
   }
+  function hasForbiddenProtectedFilter(value: unknown, scope: Scope): boolean {
+    if (!expressionHasProtectedOrigin(value, scope)) return false;
+    const node = oneNode(value);
+    if (node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args))
+      return node[1].args.some((arg: unknown) => hasForbiddenProtectedFilter(arg, scope));
+    if (node?.[0] === 'NullTest' && node[1].nulltesttype === 'IS_NOT_NULL' && !node[1].argisrow) {
+      const ref = directReference(node[1].arg, scope);
+      const origin = ref?.source.directColumns?.get(ref.column);
+      if (origin && isProtectedOrigin(origin)) return false;
+    }
+    return true;
+  }
   function isAuthorizedIdentityAggregate(value: unknown, origins: Set<string>, scope: Scope) {
     const node = oneNode(value);
-    if (node?.[0] !== 'FuncCall' || functionName(node[1]) !== 'count' || !node[1].agg_distinct || node[1].agg_star ||
+    if (node?.[0] !== 'FuncCall' || functionName(node[1]) !== 'count' || !node[1].agg_distinct || node[1].agg_star || node[1].over || node[1].agg_filter || node[1].agg_order ||
       !Array.isArray(node[1].args) || node[1].args.length !== 1 || origins.size !== 1 || ![...origins].some(isProtectedOrigin)) return false;
     const argument = oneNode(node[1].args[0]);
-    return argument?.[0] === 'ColumnRef' && resolveColumn(argument[1], scope, new Set()).size === 1;
+    const ref = directReference(node[1].args[0], scope);
+    const origin = ref?.source.directColumns?.get(ref.column);
+    return argument?.[0] === 'ColumnRef' && Boolean(origin && isProtectedOrigin(origin));
   }
 
   function expressionClassification(value: unknown, scope: Scope): 'INTERNAL' | 'AGGREGATE' {
@@ -476,7 +495,8 @@ export async function validateAtomicSql(
       if (origin) {
         const dot = origin.lastIndexOf('.');
         const rawType = schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)]?.type.toLowerCase() ?? '';
-        if (/date|timestamp/.test(rawType)) return { type: 'string', format: 'date-time' };
+        if (rawType === 'date') return { type: 'string', format: 'date' };
+        if (/timestamp/.test(rawType)) return { type: 'string', format: 'date-time' };
         if (/int/.test(rawType)) return { type: 'integer' };
         if (/numeric|decimal|real|double/.test(rawType)) return { type: 'number' };
         if (/bool/.test(rawType)) return { type: 'boolean' };
@@ -484,8 +504,8 @@ export async function validateAtomicSql(
     }
     if (kind === 'TypeCast') {
       const type = typeName(node.typeName);
-      return type === 'date' || type.startsWith('timestamp') || type === 'timestamptz'
-        ? { type: 'string', format: 'date-time' }
+      return type === 'date' ? { type: 'string', format: 'date' }
+        : type.startsWith('timestamp') || type === 'timestamptz' ? { type: 'string', format: 'date-time' }
         : type === 'boolean' ? { type: 'boolean' }
           : /int|smallint|bigint/.test(type) ? { type: 'integer' }
             : /numeric|real|double/.test(type) ? { type: 'number' }
@@ -497,7 +517,8 @@ export async function validateAtomicSql(
       if (['stddev', 'stddev_pop', 'stddev_samp', 'variance', 'var_pop', 'var_samp', 'corr'].includes(fn)) return { type: 'number' };
       if (['sum', 'avg', 'round', 'abs', 'min', 'max'].includes(fn)) return fn === 'min' || fn === 'max'
         ? inferType(node.args?.[0], scope, schema) : { type: 'number' };
-      if (fn === 'date_trunc' || fn === 'make_date') return { type: 'string', format: 'date-time' };
+      if (fn === 'make_date') return { type: 'string', format: 'date' };
+      if (fn === 'date_trunc') return { type: 'string', format: 'date-time' };
       if (['lower', 'upper', 'trim', 'coalesce', 'nullif'].includes(fn)) return inferType(node.args?.[0], scope, schema);
     }
     if (kind === 'A_Expr' && node.kind === 'AEXPR_NULLIF') return inferType(node.lexpr, scope, schema);
@@ -516,37 +537,6 @@ export async function validateAtomicSql(
     if (current?.[0] === 'FuncCall' && ['avg', 'count', 'max', 'min', 'sum', 'stddev', 'stddev_pop', 'stddev_samp', 'variance', 'var_pop', 'var_samp', 'corr'].includes(functionName(current[1]))) return true;
     if (!record(value)) return Array.isArray(value) ? value.some(containsAggregate) : false;
     return Object.values(current ? current[1] : value).some(containsAggregate);
-  }
-
-  // Only approved department relationship plus matching calendar year/month.
-  // Both sides must be independently grouped at the complete joined grain.
-  function compositePeriodJoin(value: unknown, scope: Scope, ls: Scope, rs: Scope, left: Source, right: Source, joinType: string): boolean {
-    if (ls.aliases.size !== 1 || rs.aliases.size !== 1 || !['JOIN_INNER', 'JOIN_LEFT'].includes(joinType)) return false;
-    const flatten = (v: unknown): unknown[] => {
-      const n = oneNode(v);
-      return n?.[0] === 'BoolExpr' && n[1].boolop === 'AND_EXPR' ? (n[1].args ?? []).flatMap(flatten) : [v];
-    };
-    const predicates = flatten(value);
-    if (predicates.length !== 3) return false;
-    const lk = new Set<string>(), rk = new Set<string>(), dimensions = new Set<string>();
-    for (const predicate of predicates) {
-      const n = oneNode(predicate);
-      if (n?.[0] !== 'A_Expr' || n[1].kind !== 'AEXPR_OP' || operatorName(n[1]) !== '=') return false;
-      let l = directReference(n[1].lexpr, scope), r = directReference(n[1].rexpr, scope);
-      if (l?.source === right && r?.source === left) [l, r] = [r, l];
-      if (!l || !r || l.source !== left || r.source !== right) return false;
-      const lo = left.directColumns?.get(l.column), ro = right.directColumns?.get(r.column);
-      if (lo === 'public.fm_monthly_records.department_name' && ro === 'public.departments.name' && verifiedJoins.has(pair(lo, ro))) dimensions.add('department');
-      else {
-        const lp = left.periodKeys?.get(l.column), rp = right.periodKeys?.get(r.column);
-        if (lp === 'fm:year' && rp === 'reports:year') dimensions.add('year');
-        else if (lp === 'fm:month' && rp === 'reports:month') dimensions.add('month');
-        else return false;
-      }
-      lk.add(l.column); rk.add(r.column);
-    }
-    const covers = (source: Source, keys: Set<string>) => source.uniqueKeys?.some(key => key.length === keys.size && key.every(column => keys.has(column)));
-    return dimensions.size === 3 && lk.size === 3 && rk.size === 3 && Boolean(covers(left, lk) && covers(right, rk));
   }
 
   function expressionSignature(value: unknown): string {
@@ -786,7 +776,7 @@ export async function describeAtomicSqlStructure(sql: string): Promise<SqlStruct
 
 function resolveColumn(node: Node, scope: Scope, outputAliases: Set<string>): Set<string> {
   const fields = Array.isArray(node.fields) ? node.fields.map((field: unknown) => str(field)) : [];
-  if (node.fields?.some((field: unknown) => oneNode(field)?.[0] === 'A_Star')) fail('SQL_LITERAL_OR_STAR_NOT_ALLOWED');
+  if (node.fields?.some((field: unknown) => oneNode(field)?.[0] === 'A_Star')) fail('SQL_WILDCARD_NOT_ALLOWED');
   if (!fields.length || fields.some((item: unknown) => !item)) fail('SQL_COLUMN_REFERENCE_INVALID');
   const names = fields as string[];
   if (names.length === 1 && outputAliases.has(names[0]!)) {

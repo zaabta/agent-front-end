@@ -21,7 +21,6 @@ import type { PendingToolCall } from './graph/langgraph-orchestrator.js';
 import type { CachedToolEvidence } from './tools/tool-registry.js';
 import type { Prisma } from '@prisma/client';
 import { loadPrivacyPolicyConfig } from '../privacy/privacy-policies.js';
-import { SemanticAnalyticsService } from './semantic/semantic-analytics.service.js';
 import { AtomicSqlAnalyticsService } from './semantic/atomic-sql-analytics.service.js';
 import { LLM_ROLE } from '../llm-admin/llm-admin.constants.js';
 
@@ -83,7 +82,6 @@ export class AgentService implements OnModuleDestroy {
     @Optional() @Inject(BackendTools) private readonly backendTools?: BackendTools,
     @Optional() @Inject(ConversationContextService) conversationContext?: ConversationContextService,
     @Optional() @Inject(UserMemoryService) userMemory?: UserMemoryService,
-    @Optional() @Inject(SemanticAnalyticsService) private readonly semanticAnalytics?: SemanticAnalyticsService,
     @Optional() @Inject(AtomicSqlAnalyticsService) private readonly atomicSqlAnalytics?: AtomicSqlAnalyticsService,
   ) {
     this.typegraph = typegraph;
@@ -260,7 +258,7 @@ export class AgentService implements OnModuleDestroy {
     return this.askLangGraph(message, conversationId, principal, runtime);
   }
 
-  async test(message: string, capabilities: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, principal: AuthPrincipal) {
+  async test(message: string, capabilities: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, principal: AuthPrincipal) {
     const runtime = await resolveRuntimeModels(this.prisma);
     return this.askLangGraph(message, undefined, principal, runtime, capabilities);
   }
@@ -270,7 +268,7 @@ export class AgentService implements OnModuleDestroy {
     runtime: RuntimeModelInput,
     progress?: (event: string, data: Record<string, unknown>) => Promise<void> | void,
     requestContext?: { conversationId: string; logicalRequestId: string },
-    capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
+    capabilities?: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
   ) {
     const privacyPolicyConfig = await loadPrivacyPolicyConfig(this.prisma, principal.tenantId);
     return createLangGraphOrchestrator({
@@ -286,7 +284,6 @@ export class AgentService implements OnModuleDestroy {
         data: { tenantId: principal.tenantId, userId: principal.userId, action: 'AI_PRIVACY_DECISION', details: metrics as Prisma.InputJsonValue },
       }).then(() => undefined),
       backendTools: this.backendTools,
-      semanticAnalytics: config.semanticDatabaseUrl ? this.semanticAnalytics : undefined,
       atomicSqlAnalytics: config.semanticDatabaseUrl ? this.atomicSqlAnalytics : undefined,
       capabilities,
       onToolAudit: (action, details) => this.prisma.auditLog.create({
@@ -397,7 +394,7 @@ export class AgentService implements OnModuleDestroy {
     conversationId: string | undefined,
     principal: AuthPrincipal,
     runtime: RuntimeModelInput,
-    capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
+    capabilities?: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
   ) {
     const startedAt = performance.now();
     const turn = await this.beginTurn(message, conversationId, principal);
@@ -744,9 +741,7 @@ export class AgentService implements OnModuleDestroy {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
       const evidence = item as Record<string, unknown>;
       const capturedAt = typeof evidence.capturedAt === 'string' ? Date.parse(evidence.capturedAt) : NaN;
-      const semanticTool = Boolean(config.semanticDatabaseUrl) &&
-        typeof evidence.toolId === 'string' &&
-        ['semantic_discover', 'semantic_query', 'semantic_explain', 'sql_analytics'].includes(evidence.toolId);
+      const semanticTool = Boolean(config.semanticDatabaseUrl) && evidence.toolId === 'sql_analytics';
       if (
         typeof evidence.toolId !== 'string' ||
         (!/^custom_[a-z0-9_-]{1,64}$/.test(evidence.toolId) && !semanticTool) ||

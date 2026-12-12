@@ -1,13 +1,62 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
+import { Pool } from 'pg';
 import { config } from '../../config.js';
-import { assertRestrictedSemanticDatabaseRole, validateSemanticDatabaseTarget } from './semantic-analytics.service.js';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
 import { validateAtomicSql, getApprovedSqlRelationships, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
 
 const MAX_RESULT_ROWS = 100;
 const MAX_RESULT_BYTES = 100_000;
 const QUERY_TIMEOUT_MS = 15_000;
+const trustedDatabaseTargets = new Set(['localhost:5432/atomic_ai_test', '127.0.0.1:5432/atomic_ai_test', '[::1]:5432/atomic_ai_test']);
+const allowedRelations = new Set<string>(ATOMIC_SQL_RELATIONS);
+
+export function validateAtomicSqlDatabaseTarget(connectionString: string) {
+  let database: URL;
+  try { database = new URL(connectionString); } catch { throw new Error('ATOMIC_SQL_DATABASE_URL_INVALID'); }
+  if (!['postgres:', 'postgresql:'].includes(database.protocol)) throw new Error('ATOMIC_SQL_DATABASE_URL_MUST_USE_POSTGRES');
+  const target = `${database.hostname.toLowerCase()}:${database.port || '5432'}${database.pathname}`;
+  if (!trustedDatabaseTargets.has(target)) throw new Error('ATOMIC_SQL_DATABASE_TARGET_NOT_ALLOWLISTED');
+  database.searchParams.delete('schema');
+  return database;
+}
+
+export async function assertRestrictedAtomicSqlDatabaseRole(connectionString: string, expectedDatabase: string) {
+  const pool = new Pool({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 5000, max: 1 });
+  try {
+    await pool.query('BEGIN READ ONLY');
+    const role = await pool.query(`
+      SELECT current_database() AS database, r.rolsuper, r.rolcreatedb, r.rolcreaterole,
+             r.rolreplication, r.rolbypassrls, r.rolinherit,
+             EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) AS has_role_memberships,
+             pg_has_role(current_user, 'pg_read_all_data', 'MEMBER') AS broad_read,
+             pg_has_role(current_user, 'pg_write_all_data', 'MEMBER') AS broad_write
+      FROM pg_roles r WHERE r.rolname = current_user
+    `);
+    const current = role.rows[0];
+    if (!current || current.database !== expectedDatabase || current.rolsuper || current.rolcreatedb || current.rolcreaterole ||
+        current.rolreplication || current.rolbypassrls || current.rolinherit || current.has_role_memberships || current.broad_read || current.broad_write)
+      throw new Error('ATOMIC_SQL_DATABASE_ROLE_TOO_PRIVILEGED');
+    const access = await pool.query(`
+      SELECT n.nspname || '.' || c.relname AS relation,
+        has_table_privilege(current_user, c.oid, 'SELECT') OR has_any_column_privilege(current_user, c.oid, 'SELECT') AS readable,
+        has_table_privilege(current_user, c.oid, 'INSERT') OR has_any_column_privilege(current_user, c.oid, 'INSERT') OR
+        has_table_privilege(current_user, c.oid, 'UPDATE') OR has_any_column_privilege(current_user, c.oid, 'UPDATE') OR
+        has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE') OR
+        has_table_privilege(current_user, c.oid, 'REFERENCES') OR has_table_privilege(current_user, c.oid, 'TRIGGER') AS writable
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'report_assistant') AND c.relkind IN ('r', 'v', 'm', 'p')
+    `);
+    for (const item of access.rows) if ((item.readable || item.writable) && (!allowedRelations.has(item.relation) || item.writable))
+      throw new Error('ATOMIC_SQL_DATABASE_GRANTS_OUT_OF_SCOPE');
+    if (ATOMIC_SQL_RELATIONS.some((relation) => !access.rows.some((row) => row.relation === relation && row.readable)))
+      throw new Error('ATOMIC_SQL_DATABASE_READ_GRANTS_MISSING');
+    await pool.query('COMMIT');
+  } catch (error) {
+    await pool.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally { await pool.end(); }
+}
 
 @Injectable()
 export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy {
@@ -19,8 +68,8 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
   async onModuleInit() {
     if (!config.semanticDatabaseUrl) return;
     if (process.env.NODE_ENV === 'production') throw new Error('SEMANTIC_ANALYTICS_PRODUCTION_DISABLED');
-    const target = validateSemanticDatabaseTarget(config.semanticDatabaseUrl);
-    await assertRestrictedSemanticDatabaseRole(target.toString(), 'atomic_ai_test');
+    const target = validateAtomicSqlDatabaseTarget(config.semanticDatabaseUrl);
+    await assertRestrictedAtomicSqlDatabaseRole(target.toString(), 'atomic_ai_test');
     const prisma = new PrismaClient({ datasources: { db: { url: target.toString() } } });
     try {
       const versionRows = await prisma.$queryRawUnsafe<Array<{ version: number }>>('SELECT current_setting(\'server_version_num\')::int AS version');
@@ -113,7 +162,8 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       ])));
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
       return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
-        limitReached: normalizedRows.length >= validated.limit };
+        limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
+        orderedTopNEligible: validated.hasOrdering };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;

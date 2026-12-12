@@ -1031,7 +1031,7 @@ export const api = {
     );
   },
 
-  async testAgent(message: string, capabilities: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, signal?: AbortSignal) {
+  async testAgent(message: string, capabilities: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, signal?: AbortSignal) {
     requireBase();
     const { data } = await http.post("/api/agent/test", { message, capabilities }, { signal });
     const result = agentAnswerSchema.safeParse(data);

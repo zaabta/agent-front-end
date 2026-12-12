@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HumanMessage } from '@langchain/core/messages';
+import { createVault } from 'flare-redact';
 import { createPrivacyGateway } from '../src/privacy/privacy-gateway.js';
 import { createLangGraphModel } from '../src/agent/graph/model-factory.js';
 import { config } from '../src/config.js';
 
 const external = { provider: 'openai' } as any;
+
+test('approved SQL schema metadata is preserved only when explicitly trusted for that invocation', async () => {
+  const relation = 'public.attendance_devamsiz_deliveries';
+  const flareVault = createVault({ preset: 'llm', enable: ['high_entropy'], redactKeys: true, allow: [], terms: [] });
+  assert.notEqual(flareVault.redact(relation), relation);
+
+  const privacy = createPrivacyGateway();
+  let outbound = '';
+  await privacy.invoke({ invoke: async (messages: unknown) => { outbound = JSON.stringify(messages); return 'ok'; } },
+    [new HumanMessage(`Approved schema: ${relation}; employee email: ali@example.test`)], undefined, 'planner', external,
+    { schema: relation, capabilities: 'approved-schema', metricUnits: 'units', businessContext: 'verified metadata' });
+  assert.match(outbound, new RegExp(relation.replaceAll('.', '\\.')));
+  assert.doesNotMatch(outbound, /ali@example\.test/u);
+});
 
 test('external requests are masked and answer references restore locally', async () => {
   const privacy = createPrivacyGateway();

@@ -3,6 +3,17 @@ import { AgentCitations, type AgentCitation } from "./AgentCitations";
 
 type EvidenceReference = { claimIndex: number; citationIds: string[] };
 
+const isoTimestamp = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g;
+
+function formatAnswerDates(text: string) {
+  const locale = typeof navigator === "undefined" ? "en" : navigator.language;
+  const formatter = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
+  return text.replace(isoTimestamp, (value) => {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : formatter.format(date);
+  });
+}
+
 function inlineCitations(text: string): AgentCitation[] {
   const sources = [...text.matchAll(/\[\[([^\]\r\n]+)\]\]/g)].map(
     (match) => match[1]!.trim(),
@@ -11,7 +22,7 @@ function inlineCitations(text: string): AgentCitation[] {
 }
 
 export function readableAgentText(text: string) {
-  return text
+  return formatAnswerDates(text)
     .replace(/^[ \t]*Sources:[ \t]*(?:\[\[[^\]\r\n]+\]\][ \t]*)+[ \t]*$/gim, "")
     .replace(
       /\[\[(?=[^\]\r\n]*\.(?:pdf|docx?|xlsx?|xls|csv|md|txt)(?:\s|\]))[^\]\r\n]+\]\]/gi,

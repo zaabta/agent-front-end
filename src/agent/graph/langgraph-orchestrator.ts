@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import type { TypegraphService } from '../../typegraph/typegraph.service.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
 import type { BackendTools } from '../tools/backend-tools.js';
-import type { SemanticAnalyticsService } from '../semantic/semantic-analytics.service.js';
 import type { AtomicSqlAnalyticsService } from '../semantic/atomic-sql-analytics.service.js';
 import { runAtomicSqlQuestion } from '../semantic/atomic-sql-agent.js';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
@@ -95,7 +94,7 @@ function toolCallKey(selection: { id: string; args: unknown }) {
 }
 
 function cachedToolResults(evidence: CachedToolEvidence[], principal: AuthPrincipal): ToolResult[] {
-  return evidence.filter((item) => item.toolId !== 'semantic_discover').map((item) => ({
+  return evidence.map((item) => ({
     name: item.toolId, kind: 'tool', capturedAt: item.capturedAt, invocationId: item.invocationId,
     classification: item.classification, version: item.version, input: item.input, inputSchema: item.inputSchema,
     result: item.data, outputSchema: item.outputSchema,
@@ -117,42 +116,11 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
     let outputSchema = entry.outputSchema;
     let data = entry.result;
     try {
-      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000 && entry.name === 'semantic_query') {
+      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000 && entry.name === 'sql_analytics') {
         const result = entry.result as any;
-        const firstRow = Array.isArray(result?.data) ? result.data[0] : undefined;
-        data = {
-          ...result,
-          data: firstRow && typeof firstRow === 'object'
-            ? [Object.fromEntries(Object.keys(firstRow).map((key) => [key, null]))]
-            : [],
-          cacheTruncated: true,
-          analyticalResult: {
-            evidenceAssessment: result?.analyticalResult?.evidenceAssessment,
-            periods: result?.analyticalResult?.periods?.map(({ id, start, end, status }: any) => ({ id, start, end, status })),
-          },
-        };
-        if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000) {
-          const query = result?.query ?? {};
-          input = { query: {
-            measures: query.measures ?? [], dimensions: query.dimensions ?? [], segments: query.segments ?? [],
-            timeDimensions: (query.timeDimensions ?? []).map(({ dimension, granularity, hasDateRange, comparisonRangeCount }: any) => ({ dimension, granularity, hasDateRange, comparisonRangeCount })),
-            filters: (query.filters ?? []).map(({ member, operator }: any) => ({ member, operator })), order: query.order ?? [], limit: query.limit,
-          } };
-          inputSchema = undefined;
-          outputSchema = { type: 'object', 'x-sitepilot-security': 'aggregate' };
-          data = {
-            query,
-            execution: result?.execution,
-            data: firstRow && typeof firstRow === 'object'
-              ? [Object.fromEntries(Object.keys(firstRow).map((key) => [key, null]))]
-              : [],
-            cacheTruncated: true,
-            analyticalResult: {
-              evidenceAssessment: result?.analyticalResult?.evidenceAssessment,
-              periods: result?.analyticalResult?.periods?.map(({ id, start, end, status }: any) => ({ id, start, end, status })),
-            },
-          };
-        }
+        const rows = Array.isArray(result?.rows) ? result.rows.slice() : [];
+        while (rows.length && JSON.stringify({ input, inputSchema, data: { ...result, rows, contextTruncated: true }, outputSchema }).length > 6000) rows.pop();
+        data = { ...result, rows, contextTruncated: rows.length < (result.rowCount ?? rows.length), rowsOmitted: Math.max(0, (result.rowCount ?? rows.length) - rows.length) };
       }
       if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000) continue;
     } catch {
@@ -231,9 +199,8 @@ export function createLangGraphOrchestrator(deps: {
   resolveDocumentClassifications?: (ids: string[], tenantId: string) => Promise<Map<string, string>>;
   onPrivacyMetrics?: (metrics: ReturnType<ReturnType<typeof createPrivacyGateway>['snapshotMetrics']>) => Promise<void> | void;
   backendTools?: BackendTools;
-  semanticAnalytics?: SemanticAnalyticsService;
   atomicSqlAnalytics?: AtomicSqlAnalyticsService;
-  capabilities?: { semanticAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
+  capabilities?: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean };
   onToolAudit?: (action: string, details: Record<string, unknown>) => Promise<void> | void;
   executionContext?: { conversationId: string; logicalRequestId: string };
   runtime: { router: RuntimeModelSnapshot; planner: RuntimeModelSnapshot; answer: RuntimeModelSnapshot };
@@ -257,7 +224,7 @@ export function createLangGraphOrchestrator(deps: {
     sqlGenerationCalls.delete(requestId);
     return calls;
   };
-  const activeCapabilities = deps.capabilities ?? { semanticAnalytics: true, rag: true, mcp: true, customTools: true };
+  const activeCapabilities = deps.capabilities ?? { sqlAnalytics: true, rag: true, mcp: true, customTools: true };
   const plan = createPlannerNode({
     privacy,
     model: deps.models?.planner,
@@ -282,8 +249,7 @@ export function createLangGraphOrchestrator(deps: {
         terminationReason: state.llmCalls >= MAX_REQUEST_LLM_CALLS ? 'llm_call_limit' as const : 'planning_limit' as const };
     }
     const catalog = state.catalog.length ? state.catalog : await toolRegistry.catalog(state.principal);
-    const semanticDiscovery = [...state.toolResults].reverse().find(({ name }) => name === 'semantic_discover')?.result;
-    const planned = await plan({ ...state, catalog, semanticDiscovery, currentToolResults: state.toolResults,
+      const planned = await plan({ ...state, catalog, currentToolResults: state.toolResults,
       planningAttempts: state.planningAttempts });
     const priorToolResults = planned.plan.contextRelevant && !state.toolResults.length
       ? cachedToolResults(state.toolEvidence ?? [], state.principal) : state.toolResults;
@@ -363,7 +329,7 @@ export function createLangGraphOrchestrator(deps: {
       throw new Error('INTENT_CLARIFICATION_FIELDS_REQUIRED');
     } else if (finalPlan.operation !== 'clarify' && pendingIntent) nextPending = null;
     return {
-      ...planned, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.semanticAnalyticsRelevant ? 'workspace' : finalPlan.route,
+      ...planned, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.route,
       contextRelevant: finalPlan.contextRelevant,
       catalog,
       toolResults: priorToolResults,
@@ -398,7 +364,6 @@ export function createLangGraphOrchestrator(deps: {
         principal: state.principal, route: state.route, signal: state.signal, requestId: state.requestId,
         invocationId: randomUUID(), previousSelection: state.previousSelection,
         maxContextChars: state.runtime.answer.maxContextChars ?? 16_000, catalog: state.catalog,
-        semanticCatalog: [...state.toolResults].reverse().find(({ name }) => name === 'semantic_discover')?.result as any,
         backendTools: state.backendTools, progress: state.progress,
         audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema),
         runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
@@ -493,7 +458,7 @@ export function createLangGraphOrchestrator(deps: {
   };
   const afterToolExecution = (state: typeof GraphState.State) => {
     const latest = state.toolResults.at(-1);
-    const needsAgent = state.lastToolFailure !== undefined || latest?.name === 'semantic_discover' ||
+    const needsAgent = state.lastToolFailure !== undefined ||
       latest?.execution?.evidence.completeness === 'incomplete' || latest?.sourceLimitations?.length ||
       state.recoveryContext?.category === 'DOCUMENT_SEARCH_RETURNED_NO_HITS';
     const destination = state.terminationReason || state.executionAttempts >= MAX_TOOL_EXECUTIONS

@@ -22,3 +22,27 @@ test('planner retries an intent resume that omits the complete resolved request'
   assert.equal(result.plan.resolvedRequest, 'Find the highest overtime department in November 2026.');
   assert.equal(result.llmCalls, 2);
 });
+
+test('planner requires a reply and missing choice before selecting clarification', async () => {
+  let calls = 0;
+  const prompts: string[] = [];
+  const routerModel = {
+    withStructuredOutput: () => ({ invoke: async (messages: unknown) => {
+      prompts.push(JSON.stringify(messages));
+      return { parsed: ++calls === 1
+        ? { operation: 'clarify' }
+        : { operation: 'clarify', reply: 'Hangi dönemi karşılaştırmamı istersiniz?', missingFields: ['period'] } };
+    } }),
+  } as any;
+  const plan = createPlannerNode({ privacy: createPrivacyGateway(), routerModel });
+  const result = await plan({
+    message: 'Karşılaştırma yap', history: [], memories: [], principal: { userId: 'user-a', tenantId: 'tenant-a', authMethod: 'jwt' },
+    signal: new AbortController().signal, requestId: 'clarification-schema-recovery',
+    runtime: { router: { provider: 'openai', model: 'router-test', apiKey: 'test' }, planner: { provider: 'openai', model: 'planner-test', apiKey: 'test' } } as any,
+    planningAttempts: 0, catalog: [], pendingToolCall: null, llmCalls: 0,
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.plan.reply, 'Hangi dönemi karşılaştırmamı istersiniz?');
+  assert.match(prompts[0]!, /Optional filters and presentation choices do not require clarification/u);
+  assert.match(prompts[0]!, /Do not treat execution failure or unavailable evidence as user ambiguity/u);
+});

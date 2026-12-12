@@ -53,7 +53,7 @@ test('schema recovery includes the schema-owned alternatives for invalid enum va
     runtime, requestId: 'request-enum', messages: [],
     invoke: async (input) => {
       messages.push(input);
-      return { parsed: messages.length === 1 ? { operation: 'semantic_query' } : { operation: 'registered_tool' } };
+      return { parsed: messages.length === 1 ? { operation: 'unknown_legacy_tool' } : { operation: 'registered_tool' } };
     },
   });
   assert.equal(result.parsed.operation, 'registered_tool');

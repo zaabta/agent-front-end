@@ -87,7 +87,7 @@ test('LangGraph SSE emits the restored final answer rather than protected-value 
   service.createGraph = () => ({
     invoke: async () => ({
       answer: privacy.restoreForAnswer(`Total: ${reference}`), sources: [], evidenceReferences: [],
-      toolsCalled: ['semantic_query'], citationValidation: 'valid', verificationStatus: 'not_required',
+      toolsCalled: ['sql_analytics'], citationValidation: 'valid', verificationStatus: 'not_required',
       executionStatus: 'completed', outcome: 'success', requestId: 'request-a', llmCalls: 2,
     }),
   });
