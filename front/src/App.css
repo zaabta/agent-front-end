@@ -4439,6 +4439,152 @@ html[data-theme="dark"] ::selection {
   background: #f6f5f2;
   font-weight: 700;
 }
+.agent-markdown-chart {
+  --agent-chart-1: var(--primary);
+  --agent-chart-2: #596bc5;
+  --agent-chart-3: #a96517;
+  --agent-chart-4: #167d68;
+  --agent-chart-5: #a94360;
+  --agent-chart-6: #7752a7;
+  max-width: 100%;
+  margin: 12px 0;
+  padding: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--foreground);
+}
+.agent-markdown-chart h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.agent-chart-series-name {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.agent-chart-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+.agent-chart-scroll-vertical {
+  max-height: 480px;
+  overflow-y: auto;
+  overscroll-behavior-block: contain;
+}
+.agent-chart-scroll svg {
+  display: block;
+  max-width: none;
+}
+.agent-chart-gridline {
+  stroke: var(--border);
+  stroke-dasharray: 3 4;
+  stroke-width: 1;
+}
+.agent-chart-axis {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+.agent-chart-tick,
+.agent-chart-label,
+.agent-chart-axis-label {
+  fill: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+}
+.agent-chart-axis-label {
+  fill: var(--foreground);
+  font-size: 12px;
+}
+.agent-chart-line {
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.agent-chart-area {
+  fill-opacity: 0.16;
+  stroke: none;
+}
+.agent-chart-dot {
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+.agent-chart-mark,
+.agent-chart-dot,
+.agent-chart-pie path,
+.agent-chart-pie circle {
+  cursor: crosshair;
+}
+.agent-chart-mark:focus,
+.agent-chart-dot:focus,
+.agent-chart-pie path:focus,
+.agent-chart-pie circle:focus {
+  outline: none;
+  stroke: var(--foreground);
+  stroke-width: 2;
+}
+.agent-chart-series-legend,
+.agent-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 12px 0 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+  list-style: none;
+}
+.agent-chart-series-legend li,
+.agent-chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.agent-chart-series-legend i,
+.agent-chart-legend i {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 3px;
+}
+.agent-chart-legend {
+  display: grid;
+  min-width: min(100%, 260px);
+  align-content: center;
+}
+.agent-chart-legend li span {
+  flex: 1;
+}
+.agent-chart-legend li b {
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.agent-chart-pie-layout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 16px 28px;
+}
+.agent-chart-pie {
+  width: min(100%, 320px);
+  height: auto;
+  flex: 0 1 320px;
+  overflow: visible;
+}
+html[data-theme="dark"] .agent-markdown-chart {
+  --agent-chart-2: #929fff;
+  --agent-chart-3: #e1a55c;
+  --agent-chart-4: #62c5a6;
+  --agent-chart-5: #e1849d;
+  --agent-chart-6: #b79be5;
+}
 .workspace-grid .agent-answer-content code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.92em;

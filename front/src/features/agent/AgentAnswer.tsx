@@ -1,9 +1,36 @@
 import { Streamdown } from "streamdown";
 import { AgentCitations, type AgentCitation } from "./AgentCitations";
+import { MarkdownChartPre } from "./MarkdownChart";
 
 type EvidenceReference = { claimIndex: number; citationIds: string[] };
 
 const isoTimestamp = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g;
+
+function mapOutsideCodeFences(text: string, transform: (part: string) => string) {
+  let result = "";
+  let prose = "";
+  let fence: { character: string; length: number } | undefined;
+  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    if (!fence) {
+      const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (!opener) {
+        prose += line;
+        continue;
+      }
+      result += transform(prose);
+      prose = "";
+      fence = { character: opener[0]!, length: opener.length };
+      result += line;
+      continue;
+    }
+    result += line;
+    const closer = new RegExp(
+      `^ {0,3}${fence.character}{${fence.length},}[ \\t]*(?:\\r?\\n)?$`,
+    );
+    if (closer.test(line)) fence = undefined;
+  }
+  return result + (fence ? prose : transform(prose));
+}
 
 function formatAnswerDates(text: string) {
   const locale = typeof navigator === "undefined" ? "en" : navigator.language;
@@ -22,7 +49,7 @@ function inlineCitations(text: string): AgentCitation[] {
 }
 
 export function readableAgentText(text: string) {
-  return formatAnswerDates(text)
+  return mapOutsideCodeFences(text, (part) => formatAnswerDates(part)
     .replace(/^[ \t]*Sources:[ \t]*(?:\[\[[^\]\r\n]+\]\][ \t]*)+[ \t]*$/gim, "")
     .replace(
       /\[\[(?=[^\]\r\n]*\.(?:pdf|docx?|xlsx?|xls|csv|md|txt)(?:\s|\]))[^\]\r\n]+\]\]/gi,
@@ -30,7 +57,7 @@ export function readableAgentText(text: string) {
     )
     .replace(/\*\*[ \t]*\*\*/g, "")
     .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n{3,}/g, "\n\n"))
     .trim();
 }
 
@@ -85,6 +112,7 @@ export function AgentAnswer({
       controls={false}
       lineNumbers={false}
       codeBlockMaxHeight={0}
+      components={{ pre: MarkdownChartPre }}
     >
       {text}
     </Streamdown>
