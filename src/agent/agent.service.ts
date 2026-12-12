@@ -429,9 +429,8 @@ export class AgentService implements OnModuleDestroy {
         final.outcome === 'failure' ? 'failed' : 'completed',
         final.evidenceReferences,
         final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
+        final.outcome === 'failure' ? undefined : final.toolEvidence ?? [],
       );
-      if (final.contextRelevant || final.toolEvidence?.length)
-        await this.persistToolEvidence(turn.conversationId, principal, final.toolEvidence ?? []);
       return {
         answer: final.answer,
         sources: final.sources,
@@ -524,9 +523,8 @@ export class AgentService implements OnModuleDestroy {
         final.outcome === 'failure' ? 'failed' : 'completed',
         final.evidenceReferences,
         final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
+        final.outcome === 'failure' ? undefined : final.toolEvidence ?? [],
       );
-      if (final.contextRelevant || final.toolEvidence?.length)
-        await this.persistToolEvidence(turn.conversationId, principal, final.toolEvidence ?? []);
       await write('sources', { sources: final.sources });
       timeToFirstTextMs = Math.round(performance.now() - startedAt);
       await write('text-delta', { text: final.answer, verification: final.verificationStatus });
@@ -778,9 +776,10 @@ export class AgentService implements OnModuleDestroy {
     conversationId: string,
     principal: AuthPrincipal,
     toolEvidence: CachedToolEvidence[],
+    transaction: Prisma.TransactionClient,
   ) {
     try {
-      await this.conversationContext.setToolEvidence(conversationId, principal, this.parseToolEvidence(toolEvidence));
+      await this.conversationContext.setToolEvidence(conversationId, principal, this.parseToolEvidence(toolEvidence), transaction);
     } catch (error) {
       if (
         error instanceof Error &&
@@ -804,6 +803,7 @@ export class AgentService implements OnModuleDestroy {
     status: 'completed' | 'failed' = 'completed',
     evidenceReferences: AgentStreamResult['evidenceReferences'] = [],
     pendingToolCall?: PendingToolCall | null,
+    toolEvidence?: CachedToolEvidence[],
   ) {
     const contextModel = (this.prisma as unknown as { conversationContext?: { upsert?: unknown } })
       .conversationContext;
@@ -839,6 +839,8 @@ export class AgentService implements OnModuleDestroy {
             pendingToolCall as unknown as Prisma.InputJsonValue | null,
             transaction,
           );
+        if (status === 'completed' && toolEvidence !== undefined)
+          await this.persistToolEvidence(conversationId, principal, toolEvidence, transaction);
       });
       return;
     }

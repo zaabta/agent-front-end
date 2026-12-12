@@ -78,13 +78,13 @@ export class ConversationContextService {
       return {
         ...context,
         pendingToolCall: this.decryptPendingToolCall(rows[0]?.pending_tool_call, conversationId, principal),
-        toolEvidence: this.decryptToolEvidence(rows[0]?.tool_evidence),
+        toolEvidence: this.decryptToolEvidence(rows[0]?.tool_evidence, conversationId, principal),
       };
     }
     return {
       ...context,
       pendingToolCall: this.decryptPendingToolCall((context as { pendingToolCall?: unknown }).pendingToolCall, conversationId, principal),
-      toolEvidence: this.decryptToolEvidence((context as any).toolEvidence),
+      toolEvidence: this.decryptToolEvidence((context as any).toolEvidence, conversationId, principal),
     };
   }
 
@@ -143,12 +143,13 @@ export class ConversationContextService {
     conversationId: string,
     principal: AuthPrincipal,
     toolEvidence: CachedToolEvidence[],
+    transaction?: Prisma.TransactionClient,
   ): Promise<void> {
     const encryptedToolEvidence = {
-      version: 1,
-      ...encryptCredential(JSON.stringify(toolEvidence)),
+      version: 2,
+      ...encryptCredential(JSON.stringify({ conversationId, tenantId: principal.tenantId, ownerId: principal.userId, toolEvidence })),
     };
-    const rawDb = this.prisma as any;
+    const rawDb = (transaction ?? this.prisma) as any;
     if (typeof rawDb.$executeRaw === 'function') {
       const changed = await rawDb.$executeRaw(
         Prisma.sql`UPDATE "conversation_contexts" SET "tool_evidence" = ${JSON.stringify(encryptedToolEvidence)}::jsonb WHERE "conversation_id" = ${conversationId}::uuid AND "tenant_id" = ${principal.tenantId} AND "owner_id" = ${principal.userId}`,
@@ -156,7 +157,7 @@ export class ConversationContextService {
       if (changed !== 1) throw new Error('CONVERSATION_CONTEXT_SCOPE_MISMATCH');
       return;
     }
-    const model = this.prisma.conversationContext;
+    const model = (transaction ?? this.prisma).conversationContext;
     if (!model?.upsert) return;
     const scope = { conversationId, tenantId: principal.tenantId, ownerId: principal.userId };
     const existing = await model.findFirst({ where: { conversationId } });
@@ -169,11 +170,11 @@ export class ConversationContextService {
     });
   }
 
-  private decryptToolEvidence(value: unknown): CachedToolEvidence[] {
+  private decryptToolEvidence(value: unknown, conversationId: string, principal: AuthPrincipal): CachedToolEvidence[] {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
     const encrypted = value as { version?: unknown; ciphertext?: unknown; iv?: unknown; authTag?: unknown };
     if (
-      encrypted.version !== 1 ||
+      encrypted.version !== 2 ||
       typeof encrypted.ciphertext !== 'string' ||
       typeof encrypted.iv !== 'string' ||
       typeof encrypted.authTag !== 'string'
@@ -181,7 +182,11 @@ export class ConversationContextService {
       return [];
     try {
       const parsed: unknown = JSON.parse(decryptCredential(encrypted as { ciphertext: string; iv: string; authTag: string }));
-      return Array.isArray(parsed) ? parsed as CachedToolEvidence[] : [];
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+      const payload = parsed as Record<string, unknown>;
+      return payload.conversationId === conversationId && payload.tenantId === principal.tenantId &&
+        payload.ownerId === principal.userId && Array.isArray(payload.toolEvidence)
+        ? payload.toolEvidence as CachedToolEvidence[] : [];
     } catch {
       return [];
     }

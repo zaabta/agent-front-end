@@ -108,7 +108,10 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
     if (
       entry.kind !== 'tool' ||
       !Number.isInteger(entry.version) ||
-      entry.result === undefined
+      entry.result === undefined ||
+      (entry.execution && (entry.execution.status !== 'completed' ||
+        entry.execution.evidence.authorization !== 'authorized' ||
+        entry.execution.evidence.completeness === 'incomplete'))
     )
       continue;
     let input = entry.input;
@@ -251,8 +254,15 @@ export function createLangGraphOrchestrator(deps: {
     const catalog = state.catalog.length ? state.catalog : await toolRegistry.catalog(state.principal);
       const planned = await plan({ ...state, catalog, currentToolResults: state.toolResults,
       planningAttempts: state.planningAttempts });
-    const priorToolResults = planned.plan.contextRelevant && !state.toolResults.length
-      ? cachedToolResults(state.toolEvidence ?? [], state.principal) : state.toolResults;
+    const assessment = planned.plan.evidenceAssessment;
+    const selectedIds = new Set(assessment?.evidenceIds ?? []);
+    const priorToolResults = planned.plan.route === 'workspace' && planned.plan.operation === 'respond' &&
+      planned.plan.contextRelevant && assessment?.status === 'sufficient' && !state.toolResults.length
+      ? cachedToolResults((state.toolEvidence ?? []).filter((item, index) =>
+          selectedIds.has(`P${index + 1}`) &&
+          catalog.some((tool) => tool.id === item.toolId && tool.version === item.version) &&
+          !(item.data as { contextTruncated?: boolean } | null)?.contextTruncated), state.principal)
+      : state.toolResults;
     const effectivePlan = planned.plan;
     const pendingIntent = state.pendingToolCall?.kind === 'intent' ? state.pendingToolCall : null;
     if (pendingIntent && !effectivePlan.pendingDisposition)
@@ -344,8 +354,7 @@ export function createLangGraphOrchestrator(deps: {
     privacy.setExecutionStage('tool_execution');
     const selection = state.pendingSelections[0];
     if (!selection) {
-      const cached = state.contextRelevant ? cachedToolResults(state.toolEvidence, state.principal) : [];
-      return { toolResults: cached, pendingSelections: [],
+      return { pendingSelections: [],
         terminationReason: state.terminationReason ?? (state.route === 'conversation' ? 'conversation_complete' : 'planner_selected_no_tool') };
     }
     if (state.executionAttempts >= MAX_TOOL_EXECUTIONS) return { pendingSelections: [], terminationReason: 'execution_limit' };
