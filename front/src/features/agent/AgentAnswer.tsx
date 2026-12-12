@@ -1,6 +1,6 @@
 import { Streamdown } from "streamdown";
 import { AgentCitations, type AgentCitation } from "./AgentCitations";
-import { MarkdownChartPre } from "./MarkdownChart";
+import { inlineLineChartMarkdown, MarkdownChartPre } from "./MarkdownChart";
 
 type EvidenceReference = { claimIndex: number; citationIds: string[] };
 
@@ -81,9 +81,10 @@ export function AgentAnswer({
       ),
   );
   const answerText = readableAgentText(content);
+  const displayText = inlineLineChartMarkdown(answerText) ?? answerText;
   const complexMarkdown =
-    /(^|\n)\s*\|.*\n\s*\|[-: |]+\|/m.test(answerText) ||
-    answerText.includes("```");
+    /(^|\n)\s*\|.*\n\s*\|[-: |]+\|/m.test(displayText) ||
+    displayText.includes("```");
   const citationLinks = (reference: EvidenceReference | undefined) =>
     reference?.citationIds.length ? (
       <span
@@ -121,8 +122,8 @@ export function AgentAnswer({
   return (
     <>
       {isAnimating || complexMarkdown
-        ? streamdown(answerText)
-        : answerText.split(/\n{2,}/).map((claim, claimIndex) => (
+        ? streamdown(displayText)
+        : displayText.split(/\n{2,}/).map((claim, claimIndex) => (
             <div className="agent-answer-claim" key={claimIndex}>
               {streamdown(claim, `claim-${claimIndex}`)}
               {citationLinks(

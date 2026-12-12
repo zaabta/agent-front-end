@@ -153,6 +153,132 @@ function parseChartNumber(source: string) {
   return Number.isFinite(value) ? value : null;
 }
 
+function parseMermaidXyChart(source: string): MarkdownChartData | null {
+  if (source.length > 20_000) return null;
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.shift() !== "xychart-beta") return null;
+
+  let title: string | undefined;
+  let xAxisLabel: string | undefined;
+  let labels: string[] | undefined;
+  let yAxisLabel: string | undefined;
+  let type: "bar" | "line" | undefined;
+  let values: number[] | undefined;
+
+  for (const line of lines) {
+    const titleMatch = /^title\s+"([^"\\]*(?:\\.[^"\\]*)*)"$/.exec(line);
+    const xAxisMatch = /^x-axis(?:\s+"([^"]*)")?\s+\[([^\]]*)\]$/.exec(line);
+    const yAxisMatch = /^y-axis(?:\s+"([^"]*)")?(?:\s+-?\d+(?:\.\d+)?\s+-->\s+-?\d+(?:\.\d+)?)?$/.exec(line);
+    const seriesMatch = /^(line|bar)\s+\[([^\]]*)\]$/.exec(line);
+
+    if (titleMatch) {
+      if (title !== undefined) return null;
+      title = titleMatch[1]!.replace(/\\(["\\])/g, "$1");
+    } else if (xAxisMatch) {
+      if (labels !== undefined) return null;
+      xAxisLabel = xAxisMatch[1];
+      labels = xAxisMatch[2]!
+        .match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s]+/g)
+        ?.map((label) => label.replace(/^(["'])(.*)\1$/, "$2").trim());
+    } else if (yAxisMatch) {
+      if (yAxisLabel !== undefined) return null;
+      yAxisLabel = yAxisMatch[1];
+    } else if (seriesMatch) {
+      if (values !== undefined) return null;
+      type = seriesMatch[1] as "bar" | "line";
+      values = seriesMatch[2]!
+        .split(",")
+        .map((value) => parseChartNumber(value.trim()) ?? Number.NaN);
+    } else {
+      return null;
+    }
+  }
+
+  if (!labels?.length || !values?.length || !type || labels.length !== values.length ||
+      labels.length > 40 || values.some((value) => !Number.isFinite(value))) return null;
+  const chart = chartSchema.safeParse({
+    type,
+    ...(title ? { title } : {}),
+    labels,
+    series: [{ name: yAxisLabel?.trim() || "Series", values }],
+    ...(xAxisLabel?.trim() ? { xAxisLabel: xAxisLabel.trim() } : {}),
+    ...(yAxisLabel?.trim() ? { yAxisLabel: yAxisLabel.trim() } : {}),
+  });
+  return chart.success ? chart.data : null;
+}
+
+function parseMermaidPieChart(source: string): MarkdownChartData | null {
+  if (source.length > 20_000) return null;
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const heading = /^pie(?:\s+title\s+(.+))?$/.exec(lines.shift() ?? "");
+  if (!heading || !lines.length || lines.length > 40) return null;
+
+  const rows = lines.map((line) => {
+    const match = /^"((?:\\.|[^"\\])*)"\s*:\s*(.+)$/.exec(line);
+    const value = match ? parseChartNumber(match[2]!.trim()) : null;
+    return match && value !== null
+      ? { label: match[1]!.replace(/\\(["\\])/g, "$1"), value }
+      : null;
+  });
+  if (rows.some((row) => !row)) return null;
+
+  const chart = chartSchema.safeParse({
+    type: "pie",
+    ...(heading[1] ? { title: heading[1].trim() } : {}),
+    labels: rows.map((row) => row!.label),
+    series: [{ name: " ", values: rows.map((row) => row!.value) }],
+  });
+  return chart.success ? chart.data : null;
+}
+
+function parseInlineLineChart(source: string): MarkdownChartData | null {
+  if (source.length > 20_000) return null;
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2 || lines.length > 3) return null;
+
+  const title = lines[0]!.replace(/^\*\*(.+)\*\*$/, "$1").trim();
+  const points = lines.slice(1).join(" ").split(/\s+─{2,}\s+/u);
+  if (points.length < 2 || points.length > 40) return null;
+  const rows = points.map((point) => {
+    const match = /^(?<label>.+?)\s+\((?<value>[+\-−﹣－]?\p{Nd}[\p{Nd}\s.,\u00a0\u202f٫٬]*\p{Nd}|[+\-−﹣－]?\p{Nd})\)$/u.exec(point);
+    const value = match?.groups?.value ? parseChartNumber(match.groups.value) : null;
+    return match?.groups?.label && value !== null
+      ? { label: match.groups.label.trim(), value }
+      : null;
+  });
+  if (rows.some((row) => !row)) return null;
+
+  const chart = chartSchema.safeParse({
+    type: "line",
+    title,
+    labels: rows.map((row) => row!.label),
+    series: [{ name: " ", values: rows.map((row) => row!.value) }],
+  });
+  return chart.success ? chart.data : null;
+}
+
+export function inlineLineChartMarkdown(source: string): string | null {
+  if (source.length > 20_000) return null;
+  const lines = source.split(/\r?\n/);
+  const contentLines = lines
+    .map((line, index) => ({ line: line.trim(), index }))
+    .filter(({ line }) => line);
+
+  for (let index = 0; index < contentLines.length - 1; index++) {
+    const heading = contentLines[index]!;
+    const points = contentLines[index + 1]!;
+    const chart = parseInlineLineChart(`${heading.line}\n${points.line}`);
+    if (!chart) continue;
+    const block = `\`\`\`chart\n${JSON.stringify(chart)}\n\`\`\``;
+    return [
+      lines.slice(0, heading.index).join("\n").trim(),
+      block,
+      lines.slice(points.index + 1).join("\n").trim(),
+    ].filter(Boolean).join("\n\n");
+  }
+  return null;
+}
+
 function parseAsciiBarChart(source: string): MarkdownChartData | null {
   if (source.length > 20_000) return null;
   const lines = source.split(/\r?\n/).filter((line) => line.trim());
@@ -314,7 +440,7 @@ function PieChart({ chart }: { chart: MarkdownChartData }) {
   return (
     <div className="agent-markdown-chart" dir="auto">
       {chart.title && <h3>{chart.title}</h3>}
-      <p className="agent-chart-series-name">{series.name}</p>
+      {series.name.trim() && <p className="agent-chart-series-name">{series.name}</p>}
       <div className="agent-chart-pie-layout">
         <svg
           aria-label={chart.title ?? "pie"}
@@ -526,17 +652,18 @@ function CartesianChart({ chart }: { chart: MarkdownChartData }) {
   const dataMin = Math.min(...values);
   const dataMax = Math.max(...values);
   const dataRange = dataMax - dataMin;
-  const zoomBars =
-    chart.type === "bar" && dataMin > 0 && dataRange > 0 && dataRange / dataMax < 0.2;
+  const zoomedScale =
+    (chart.type === "bar" || chart.type === "line") &&
+    dataMin > 0 && dataRange > 0 && dataRange / dataMax < 0.2;
   const rawTickStep = dataRange / 4;
   const tickMagnitude = 10 ** Math.floor(Math.log10(rawTickStep || 1));
   const tickStep =
     [1, 2, 5, 10].find((step) => step * tickMagnitude >= rawTickStep)!
     * tickMagnitude;
-  const min = zoomBars
+  const min = zoomedScale
     ? Math.max(0, Math.floor(dataMin / tickStep) * tickStep)
     : Math.min(0, dataMin);
-  const max = zoomBars
+  const max = zoomedScale
     ? Math.ceil(dataMax / tickStep) * tickStep
     : Math.max(0, dataMax);
   const range = max - min || 1;
@@ -551,15 +678,16 @@ function CartesianChart({ chart }: { chart: MarkdownChartData }) {
   const left = yAxisText ? 82 : 64;
   const right = 18;
   const top = 24;
-  const bottom = Math.min(
-    220,
-    Math.max(100, longestLabel * 4.6 + 50 + (chart.xAxisLabel ? 20 : 0)),
-  );
+  const horizontalNumericLabels =
+    chart.type === "line" && chart.labels.every((label) => /^[-+]?\d+(?:[.,]\d+)?$/.test(label));
+  const bottom = horizontalNumericLabels
+    ? 64
+    : Math.min(220, Math.max(100, longestLabel * 4.6 + 50 + (chart.xAxisLabel ? 20 : 0)));
   const plotWidth = width - left - right;
   const plotHeight = height - top - bottom;
   const categoryWidth = plotWidth / chart.labels.length;
   const y = (value: number) => top + ((max - value) / range) * plotHeight;
-  const zero = zoomBars ? y(min) : y(0);
+  const zero = zoomedScale ? y(min) : y(0);
   const chartRows = chart.labels.map((label, index) => ({ label, index }));
 
   return (
@@ -707,8 +835,8 @@ function CartesianChart({ chart }: { chart: MarkdownChartData }) {
               <text
                 className="agent-chart-label"
                 key={`${label}-${index}`}
-                textAnchor="end"
-                transform={`rotate(-45 ${labelX} ${labelY})`}
+                textAnchor={horizontalNumericLabels ? "middle" : "end"}
+                {...(!horizontalNumericLabels ? { transform: `rotate(-45 ${labelX} ${labelY})` } : {})}
                 x={labelX}
                 y={labelY}
               >
@@ -792,6 +920,8 @@ export function MarkdownChartPre({
     const source = code.source.trim();
     const chart = code.language === "chart"
       ? parseMarkdownChart(source)
+      : code.language === "mermaid"
+        ? parseMermaidPieChart(source) ?? parseMermaidXyChart(source)
       : ["text", "txt", "plaintext"].includes(code.language)
         ? parseAsciiDotChart(source) ??
           parseAsciiSingleDotChart(source) ??
