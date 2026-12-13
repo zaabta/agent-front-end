@@ -122,6 +122,7 @@ export function createPlannerNode(deps: {
     selectedToolId?: string;
     schemaValidationOutcome: string;
   }) => Promise<void> | void;
+  onExecutionDiagnostic?: (event: Record<string, unknown>) => void;
 }) {
   return async (state: PlannerState) => {
     const iteration = state.planningAttempts;
@@ -294,6 +295,12 @@ export function createPlannerNode(deps: {
         status: 'failed',
         error,
       });
+      deps.onExecutionDiagnostic?.({
+        event: 'agent_planner_failure',
+        requestId: state.requestId,
+        phase: initialDecision ? 'router' : 'planner',
+        failureType: error instanceof Error ? error.name : 'unknown',
+      });
       throw error;
     }
     const plan = validated.parsed;
@@ -317,6 +324,20 @@ export function createPlannerNode(deps: {
       structuredOutputAttempts: validated.attempts,
       latencyMs: Math.round(performance.now() - startedAt),
     }));
+    deps.onExecutionDiagnostic?.({
+      event: 'agent_planner_decision',
+      requestId: state.requestId,
+      iteration,
+      evidenceStatus: plan.evidenceAssessment?.status ?? 'not_assessed',
+      evidenceCount: plan.evidenceAssessment?.evidenceIds.length ?? 0,
+      evidenceGapCount: plan.evidenceAssessment?.gaps.length ?? 0,
+      selectedOperation: plan.operation,
+      selectedToolIds,
+      localMeasureKind: plan.localMeasure?.kind ?? null,
+      schemaValidationOutcome: 'valid',
+      structuredOutputAttempts: validated.attempts,
+      latencyMs: Math.round(performance.now() - startedAt),
+    });
     await deps.onDiagnostic?.({
       requestId: state.requestId,
       tenantId: state.principal.tenantId,

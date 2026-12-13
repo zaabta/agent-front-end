@@ -211,6 +211,7 @@ export function createLangGraphOrchestrator(deps: {
   executionContext?: { conversationId: string; logicalRequestId: string };
   runtime: { router: RuntimeModelSnapshot; planner: RuntimeModelSnapshot; answer: RuntimeModelSnapshot };
   progress?: GraphProgress;
+  onDiagnostic?: (event: Record<string, unknown>) => void;
   onUsage?: (record: GraphUsage) => Promise<void> | void;
   onPlannerDiagnostic?: (diagnostic: {
     requestId: string;
@@ -222,6 +223,9 @@ export function createLangGraphOrchestrator(deps: {
   }) => Promise<void> | void;
   models?: { router: RouterModel; planner: PlannerModel; answer: AnswerModel };
 }) {
+  const reportDiagnostic = (event: Record<string, unknown>) => {
+    try { deps.onDiagnostic?.(event); } catch { /* Diagnostics must not alter execution. */ }
+  };
   const privacy = createPrivacyGateway(deps.privacyPolicyConfig, deps.principal.tenantId);
   const toolRegistry = createAgentToolRegistry(deps);
   const sqlGenerationCalls = new Map<string, number>();
@@ -237,6 +241,7 @@ export function createLangGraphOrchestrator(deps: {
     routerModel: deps.models?.router,
     onUsage: deps.onUsage,
     onDiagnostic: deps.onPlannerDiagnostic,
+    onExecutionDiagnostic: reportDiagnostic,
   });
   const planner = async (state: PlannerState & {
     plan?: AgentPlan;
@@ -397,6 +402,7 @@ export function createLangGraphOrchestrator(deps: {
             sqlGenerationCalls.set(state.requestId, (sqlGenerationCalls.get(state.requestId) ?? 0) + 1);
           },
           onUsage: deps.onUsage,
+          onDiagnostic: reportDiagnostic,
         }) : undefined,
       });
     } catch (error) {
@@ -405,6 +411,9 @@ export function createLangGraphOrchestrator(deps: {
       console.info(JSON.stringify({ event: 'agent_tool_execution_result', requestId: state.requestId,
         toolId: selection.id, status: 'failed', recoverable: Boolean(failure?.recoverable),
         durationMs: Math.round(performance.now() - startedAt), errorCode: code }));
+      reportDiagnostic({ event: 'agent_tool_execution_result', requestId: state.requestId,
+        toolId: selection.id, status: 'failed', recoverable: Boolean(failure?.recoverable),
+        durationMs: Math.round(performance.now() - startedAt), errorCode: code });
       const exhaustedSql = selection.id === "sql_analytics" && code === "SQL_ANALYTICS_FAILED";
       if (!failure?.recoverable && !exhaustedSql) throw error;
       return {
@@ -421,6 +430,9 @@ export function createLangGraphOrchestrator(deps: {
     console.info(JSON.stringify({ event: 'agent_tool_execution_result', requestId: state.requestId,
       toolId: selection.id, status: result.status, durationMs: Math.round(performance.now() - startedAt),
       ...(result.status === 'invalid' ? { validationIssues: result.validationIssues?.map(({ path, code }) => ({ path, code })) ?? [] } : {}) }));
+    reportDiagnostic({ event: 'agent_tool_execution_result', requestId: state.requestId,
+      toolId: selection.id, status: result.status, durationMs: Math.round(performance.now() - startedAt),
+      ...(result.status === 'invalid' ? { validationIssues: result.validationIssues?.map(({ path, code }) => ({ path, code })) ?? [] } : {}) });
     if (result.status === 'unavailable') return {
       attemptedToolCalls, executionAttempts, pendingSelections: [],
       lastToolFailure: { status: 'failed', toolId: selection.id, code: 'TOOL_UNAVAILABLE', recoverable: false },
@@ -438,6 +450,12 @@ export function createLangGraphOrchestrator(deps: {
         missingFields: result.missingFields, intent: state.pendingToolCall?.intent ?? state.message,
         attempts: (state.pendingToolCall?.attempts ?? 0) + 1 } } : {}),
     };
+    if (result.result.execution) {
+      const { evidence } = result.result.execution;
+      reportDiagnostic({ event: 'agent_tool_evidence', requestId: state.requestId, toolId: selection.id,
+        execution: evidence.execution, authorization: evidence.authorization, completeness: evidence.completeness,
+        intentSatisfied: evidence.intentSatisfied, answerVerified: evidence.answerVerified, reason: evidence.reason });
+    }
     const toolResults = [...state.toolResults, result.result];
     const toolEvidence = cacheableToolEvidence(toolResults);
     const nextSelections = state.pendingSelections.slice(1);
@@ -505,16 +523,29 @@ export function createLangGraphOrchestrator(deps: {
     return destination;
   };
   const answerProvider = createAnswerProvider({ privacy, model: deps.models?.answer, onUsage: deps.onUsage,
-    resolveDocumentClassifications: deps.resolveDocumentClassifications });
+    resolveDocumentClassifications: deps.resolveDocumentClassifications, onDiagnostic: reportDiagnostic });
   const answer = async (state: typeof GraphState.State) => {
-    const result = await answerProvider(state);
-    console.info(JSON.stringify({ event: 'agent_graph_complete', requestId: state.requestId, route: state.route,
+    let result: Awaited<ReturnType<typeof answerProvider>>;
+    try {
+      result = await answerProvider(state);
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error &&
+        typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.code)
+        ? error.code
+        : undefined;
+      reportDiagnostic({ event: 'agent_answer_failure', requestId: state.requestId,
+        failureType: error instanceof Error ? error.name : 'unknown', ...(code ? { errorCode: code } : {}) });
+      throw error;
+    }
+    const diagnostic = { event: 'agent_graph_complete', requestId: state.requestId, route: state.route,
       terminationReason: ('terminationReason' in result ? result.terminationReason : undefined) ?? state.terminationReason ?? 'completed', planningIterations: state.planningAttempts,
       toolExecutions: state.executionAttempts, llmCalls: 'llmCalls' in result ? result.llmCalls : state.llmCalls, outcome: result.outcome,
       privacy: (() => { const metrics = privacy.snapshotMetrics(); return { maskedValues: metrics.maskedValueCount,
         redactedValues: metrics.redactedValueCount, restoredValues: metrics.restoredValueCount,
         unresolvedReferences: metrics.unresolvedReferenceCount, unresolvedRequestReferences: metrics.unresolvedRequestReferenceCount,
-        restorationMs: Math.round(metrics.restorationMs) }; })(), durationMs: Math.round(performance.now() - state.startedAt) }));
+        restorationMs: Math.round(metrics.restorationMs) }; })(), durationMs: Math.round(performance.now() - state.startedAt) };
+    console.info(JSON.stringify(diagnostic));
+    reportDiagnostic(diagnostic);
     return result;
   };
 

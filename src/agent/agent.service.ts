@@ -258,9 +258,9 @@ export class AgentService implements OnModuleDestroy {
     return this.askLangGraph(message, conversationId, principal, runtime);
   }
 
-  async test(message: string, capabilities: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, principal: AuthPrincipal) {
+  async test(message: string, capabilities: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean }, principal: AuthPrincipal, onDiagnostic?: (event: Record<string, unknown>) => void) {
     const runtime = await resolveRuntimeModels(this.prisma);
-    return this.askLangGraph(message, undefined, principal, runtime, capabilities);
+    return this.askLangGraph(message, undefined, principal, runtime, capabilities, onDiagnostic);
   }
 
   protected async createGraph(
@@ -269,6 +269,7 @@ export class AgentService implements OnModuleDestroy {
     progress?: (event: string, data: Record<string, unknown>) => Promise<void> | void,
     requestContext?: { conversationId: string; logicalRequestId: string },
     capabilities?: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
+    onDiagnostic?: (event: Record<string, unknown>) => void,
   ) {
     const privacyPolicyConfig = await loadPrivacyPolicyConfig(this.prisma, principal.tenantId);
     return createLangGraphOrchestrator({
@@ -286,6 +287,7 @@ export class AgentService implements OnModuleDestroy {
       backendTools: this.backendTools,
       atomicSqlAnalytics: config.semanticDatabaseUrl ? this.atomicSqlAnalytics : undefined,
       capabilities,
+      onDiagnostic,
       onToolAudit: (action, details) => this.prisma.auditLog.create({
         data: { tenantId: principal.tenantId, userId: principal.userId, action, details: details as Prisma.InputJsonValue },
       }).then(() => undefined),
@@ -395,6 +397,7 @@ export class AgentService implements OnModuleDestroy {
     principal: AuthPrincipal,
     runtime: RuntimeModelInput,
     capabilities?: { sqlAnalytics: boolean; rag: boolean; mcp: boolean; customTools: boolean },
+    onDiagnostic?: (event: Record<string, unknown>) => void,
   ) {
     const startedAt = performance.now();
     const turn = await this.beginTurn(message, conversationId, principal);
@@ -403,7 +406,7 @@ export class AgentService implements OnModuleDestroy {
       graph = await this.createGraph(principal, runtime, undefined, {
       conversationId: turn.conversationId,
       logicalRequestId: turn.assistantMessageId,
-      }, capabilities);
+      }, capabilities, onDiagnostic);
       const final = await graph.invoke({
         message,
         history: turn.prompt.slice(0, -1),

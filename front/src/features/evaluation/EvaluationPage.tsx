@@ -16,6 +16,87 @@ const snapshot = z.object({
 });
 const caseSchema = snapshot.extend({ id: z.string(), createdAt: z.string() });
 const verdictSchema = z.enum(["pending", "correct", "partial", "incorrect"]);
+const diagnosticRowsSchema = z.array(z.object({
+  cached: z.boolean().optional(),
+  rows: z.number().optional(),
+  protectedCells: z.number().optional(),
+  redactedCells: z.number().optional(),
+  nullCells: z.number().optional(),
+  repeatedTokenGroups: z.number().optional(),
+  structurePresent: z.boolean().optional(),
+  contextTruncated: z.boolean().optional(),
+}));
+const diagnosticSchema = z.object({
+  event: z.string(),
+  requestId: z.string().optional(),
+  phase: z.string().optional(),
+  failureType: z.string().optional(),
+  errorCode: z.string().optional(),
+  omittedEvents: z.number().optional(),
+  toolId: z.string().optional(),
+  status: z.string().optional(),
+  recoverable: z.boolean().optional(),
+  authorization: z.string().optional(),
+  completeness: z.string().optional(),
+  answerVerified: z.string().optional(),
+  intentSatisfied: z.boolean().optional(),
+  reason: z.string().optional(),
+  execution: z.string().optional(),
+  mode: z.string().optional(),
+  route: z.string().optional(),
+  outcome: z.string().optional(),
+  availableToolIds: z.array(z.string()).optional(),
+  selectedToolId: z.string().optional(),
+  selectedToolIds: z.array(z.string()).optional(),
+  localMeasureKind: z.string().nullable().optional(),
+  terminationReason: z.string().optional(),
+  selectedOperation: z.string().optional(),
+  evidenceStatus: z.string().optional(),
+  evidenceCount: z.number().optional(),
+  evidenceGapCount: z.number().optional(),
+  answerStatus: z.string().optional(),
+  requested: z.boolean().optional(),
+  verifiable: z.boolean().optional(),
+  requiredRows: z.number().optional(),
+  missingRows: z.number().nullable().optional(),
+  rows: z.number().optional(),
+  input: diagnosticRowsSchema.optional(),
+  protected: diagnosticRowsSchema.optional(),
+  included: diagnosticRowsSchema.optional(),
+  evidenceBudget: z.number().optional(),
+  evidenceChars: z.number().optional(),
+  evidenceOmitted: z.boolean().optional(),
+  useBindings: z.boolean().optional(),
+  bindingCount: z.number().optional(),
+  cellReferencesUsed: z.number().optional(),
+  protectedReferencesUsed: z.number().optional(),
+  attempt: z.number().optional(),
+  issueCodes: z.array(z.string()).optional(),
+  astNodeType: z.string().optional(),
+  fieldPath: z.string().optional(),
+  databaseCode: z.string().optional(),
+  candidateAttempts: z.number().optional(),
+  generationAttempts: z.number().optional(),
+  deadlineReached: z.boolean().optional(),
+  hasRepairGuidance: z.boolean().optional(),
+  validationIssues: z.array(z.object({ path: z.string(), code: z.string() })).optional(),
+  iteration: z.number().optional(),
+  schemaValidationOutcome: z.string().optional(),
+  structuredOutputAttempts: z.number().optional(),
+  latencyMs: z.number().optional(),
+  durationMs: z.number().optional(),
+  planningIterations: z.number().optional(),
+  toolExecutions: z.number().optional(),
+  llmCalls: z.number().optional(),
+  privacy: z.object({
+    maskedValues: z.number(),
+    redactedValues: z.number(),
+    restoredValues: z.number(),
+    unresolvedReferences: z.number(),
+    unresolvedRequestReferences: z.number(),
+    restorationMs: z.number(),
+  }).optional(),
+});
 const runSchema = z.object({
   id: z.string(),
   caseId: z.string(),
@@ -24,6 +105,7 @@ const runSchema = z.object({
   notes: z.string(),
   createdAt: z.string(),
   result: z.object({
+    diagnostics: z.array(diagnosticSchema).max(100).optional(),
     answer: z.string().optional(),
     outcome: z.string().optional(),
     error: z.string().optional(),
@@ -38,6 +120,7 @@ const runSchema = z.object({
   }),
 });
 type Run = z.infer<typeof runSchema>;
+type Diagnostic = z.infer<typeof diagnosticSchema>;
 const empty = {
   title: "",
   suite: "General",
@@ -276,6 +359,7 @@ function Review({ run, onSaved }: { run: Run; onSaved: () => Promise<void> }) {
       <p className="evaluation-run-meta">
         LLM calls: {run.result.timing?.llmCalls ?? "Unknown"} · Tools: {run.result.toolsCalled?.join(", ") || "None recorded"}
       </p>
+      <ExecutionDiagnostics events={run.result.diagnostics} />
       <div className="evaluation-usage">
         <h4>Model usage</h4>
         {run.result.usage?.length ? run.result.usage.map((usage, index) => (
@@ -301,6 +385,122 @@ function Review({ run, onSaved }: { run: Run; onSaved: () => Promise<void> }) {
           {save.isError && <p role="alert">Could not save review.</p>}
         </div>
       </form>
+    </section>
+  );
+}
+
+function ExecutionDiagnostics({ events }: { events?: Diagnostic[] }) {
+  if (!events?.length) {
+    return (
+      <section className="evaluation-diagnostics">
+        <div className="panel-heading"><div><h3>Execution Diagnostics</h3><p>No diagnostic events were saved for this run.</p></div></div>
+      </section>
+    );
+  }
+
+  const titles: Record<string, string> = {
+    agent_planner_decision: "Planner decision",
+    agent_planner_failure: "Planner failure",
+    agent_tool_execution_result: "Tool execution",
+    agent_tool_evidence: "Evidence status",
+    atomic_sql_query_rejected: "SQL query rejected",
+    atomic_sql_execution_failed: "SQL execution failed",
+    atomic_sql_review_rejected: "SQL semantic review rejected",
+    atomic_sql_attempts_exhausted: "SQL retries exhausted",
+    agent_local_measure_gate: "Local calculation check",
+    agent_answer_evidence_diagnostic: "Evidence passed to answer generation",
+    agent_answer_completeness: "Answer coverage",
+    agent_answer_binding_diagnostic: "Evidence reference check",
+    agent_renderer: "Answer production",
+    agent_answer_failure: "Answer generation failed",
+    agent_graph_complete: "Execution complete",
+    evaluation_execution_failed: "Evaluation execution failed",
+  };
+  const label = (key: string) => key.replace(/([A-Z])/g, " $1").replace(/^./, (first) => first.toUpperCase());
+  const value = (item: unknown) => item === null ? "null" : typeof item === "object" ? JSON.stringify(item) : String(item);
+  const totalRows = (items?: Diagnostic["input"]) => items?.reduce((total, item) => total + (item.rows ?? 0), 0);
+  const summary = (event: Diagnostic) => {
+    switch (event.event) {
+      case "agent_planner_decision":
+        return [event.selectedOperation, event.selectedToolIds?.length ? `Tools: ${event.selectedToolIds.join(", ")}` : undefined,
+          `Evidence: ${event.evidenceStatus ?? "not assessed"}`].filter(Boolean).join(" · ");
+      case "agent_tool_execution_result":
+        return [event.toolId, event.status, event.errorCode, event.durationMs == null ? undefined : `${event.durationMs} ms`].filter(Boolean).join(" · ");
+      case "agent_tool_evidence":
+        return [event.authorization, `${event.completeness ?? "unknown"} evidence`,
+          `${event.answerVerified ?? "unknown"} answer`, event.reason].filter(Boolean).join(" · ");
+      case "atomic_sql_query_rejected":
+      case "atomic_sql_execution_failed":
+        return [event.errorCode, event.phase, event.databaseCode, event.fieldPath].filter(Boolean).join(" · ");
+      case "atomic_sql_review_rejected":
+        return event.issueCodes?.length ? `Review issues: ${event.issueCodes.join(", ")}` : "Semantic SQL review rejected this query.";
+      case "atomic_sql_attempts_exhausted":
+        return [event.reason, event.candidateAttempts == null ? undefined : `${event.candidateAttempts} candidates`].filter(Boolean).join(" · ");
+      case "agent_local_measure_gate":
+        return [event.status, event.reason].filter(Boolean).join(" · ");
+      case "agent_answer_evidence_diagnostic":
+        return `${totalRows(event.input) ?? 0} source rows · ${totalRows(event.included) ?? 0} rows sent to answer generation`;
+      case "agent_answer_completeness":
+        return event.requested
+          ? `${event.requiredRows ?? "?"} required rows · ${event.missingRows ?? "unverified"} missing`
+          : "No exhaustive row coverage was requested.";
+      case "agent_answer_binding_diagnostic":
+        return [`${event.answerStatus ?? "Answer status unknown"}`,
+          `${event.cellReferencesUsed ?? 0} cell references`, `${event.protectedReferencesUsed ?? 0} protected references`].join(" · ");
+      case "agent_renderer":
+        return [event.mode?.replaceAll("_", " "), event.reason?.replaceAll("_", " "), event.rows == null ? undefined : `${event.rows} rows`].filter(Boolean).join(" · ");
+      case "agent_graph_complete":
+        return [event.outcome, event.durationMs == null ? undefined : `${event.durationMs} ms`,
+          event.planningIterations == null ? undefined : `${event.planningIterations} planning steps`,
+          event.toolExecutions == null ? undefined : `${event.toolExecutions} tool runs`].filter(Boolean).join(" · ");
+      default:
+        return [event.errorCode, event.failureType, event.reason].filter(Boolean).join(" · ") || "Diagnostic details recorded.";
+    }
+  };
+  const state = (event: Diagnostic) => {
+    if (/rejected|failure|failed|exhausted/.test(event.event) || event.status === "failed" || event.status === "invalid")
+      return { label: event.event.includes("rejected") ? "Rejected" : "Failed", tone: "error" };
+    if (event.event === "agent_graph_complete")
+      return { label: event.outcome === "success" ? "Success" : event.outcome ?? "Completed", tone: event.outcome === "success" ? "success" : "neutral" };
+    if (event.status === "executed") return { label: "Executed", tone: "success" };
+    return { label: "Info", tone: "neutral" };
+  };
+
+  return (
+    <section className="evaluation-diagnostics" aria-label="Execution Diagnostics">
+      <div className="panel-heading">
+        <div>
+          <h3>Execution Diagnostics</h3>
+          <p>Rejection reasons, evidence checks and answer-generation path for this run.</p>
+        </div>
+        <span className="evaluation-count">{events.length} events</span>
+      </div>
+      <ol className="evaluation-diagnostic-list">
+        {events.map((event, index) => (
+          <li className="evaluation-diagnostic" key={`${event.event}-${event.attempt ?? index}-${index}`}>
+            <span className="evaluation-diagnostic-index">{String(index + 1).padStart(2, "0")}</span>
+            <div className="evaluation-diagnostic-content">
+              <div className="evaluation-diagnostic-heading">
+                <div>
+                  <strong>{titles[event.event] ?? label(event.event)}</strong>
+                  <p>{summary(event)}</p>
+                </div>
+                <span className={`evaluation-diagnostic-state is-${state(event).tone}`}>{state(event).label}</span>
+              </div>
+              <details>
+                <summary>Technical details</summary>
+                <dl>
+                  {Object.entries(event)
+                    .filter(([key, item]) => key !== "event" && key !== "requestId" && item !== undefined)
+                    .map(([key, item]) => (
+                      <div key={key}><dt>{label(key)}</dt><dd>{value(item)}</dd></div>
+                    ))}
+                </dl>
+              </details>
+            </div>
+          </li>
+        ))}
+      </ol>
     </section>
   );
 }

@@ -45,12 +45,33 @@ export class EvaluationController {
     if (!c) throw new NotFoundException('EVALUATION_CASE_NOT_FOUND');
     const start = Date.now();
     let result: Prisma.InputJsonValue;
+    const diagnostics: Record<string, unknown>[] = [];
+    let omittedDiagnostics = 0;
+    const captureDiagnostic = (event: Record<string, unknown>) => {
+      if (diagnostics.length < 100) diagnostics.push(event);
+      else omittedDiagnostics++;
+    };
+    const savedDiagnostics = () => omittedDiagnostics
+      ? [...diagnostics.slice(0, 99), { event: 'diagnostics_truncated', omittedEvents: omittedDiagnostics }]
+      : diagnostics;
     try {
-      const actual = await this.agent.test(c.question, { sqlAnalytics: c.capability === 'sql', rag: c.capability === 'rag', mcp: false, customTools: false }, p);
+      const actual = await this.agent.test(
+        c.question,
+        { sqlAnalytics: c.capability === 'sql', rag: c.capability === 'rag', mcp: false, customTools: false },
+        p,
+        captureDiagnostic,
+      );
       const usage = await this.prisma.llmUsage.findMany({ where: { ...scope(p), conversationId: actual.conversationId }, select: { role: true, provider: true, modelId: true, inputTokens: true, outputTokens: true, totalTokens: true, status: true } });
-      result = JSON.parse(JSON.stringify({ ...actual, usage }));
-    } catch {
-      result = { outcome: 'failure', error: 'EVALUATION_EXECUTION_FAILED', timing: { totalMs: Date.now() - start } };
+      result = JSON.parse(JSON.stringify({ ...actual, usage, diagnostics: savedDiagnostics() }));
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error &&
+        typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.code)
+        ? error.code
+        : 'EVALUATION_EXECUTION_FAILED';
+      captureDiagnostic({ event: 'evaluation_execution_failed', errorCode: code,
+        failureType: error instanceof Error ? error.name : 'unknown' });
+      result = JSON.parse(JSON.stringify({ outcome: 'failure', error: code,
+        timing: { totalMs: Date.now() - start }, diagnostics: savedDiagnostics() }));
     }
     return this.prisma.agentEvaluationRun.create({ data: { ...scope(p), caseId: c.id, snapshot: { title: c.title, suite: c.suite, question: c.question, expected: c.expected, capability: c.capability }, result } });
   }

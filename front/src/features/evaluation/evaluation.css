@@ -301,6 +301,158 @@
   margin: 6px 0 0;
 }
 
+.evaluation-diagnostics {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.evaluation-diagnostics > .panel-heading {
+  align-items: center;
+  margin-bottom: 13px;
+}
+
+.evaluation-diagnostics > .panel-heading h3 {
+  margin: 0;
+  color: var(--foreground);
+  font-family: Manrope, sans-serif;
+  font-size: 14px;
+}
+
+.evaluation-diagnostic-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0 0 0 6px;
+  border-left: 1px solid var(--border);
+  list-style: none;
+}
+
+.evaluation-diagnostic {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 9px;
+  padding: 0 0 11px;
+}
+
+.evaluation-diagnostic:last-child {
+  padding-bottom: 0;
+}
+
+.evaluation-diagnostic-index {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: -19px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.evaluation-diagnostic-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 13px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px 8px 0 0;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+}
+
+.evaluation-diagnostic-heading p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.evaluation-diagnostic-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: capitalize;
+}
+
+.evaluation-diagnostic-state.is-success {
+  border-color: color-mix(in srgb, #24835e 25%, var(--border));
+  background: color-mix(in srgb, #24835e 8%, var(--surface));
+  color: #24835e;
+}
+
+.evaluation-diagnostic-state.is-error {
+  border-color: color-mix(in srgb, #b54735 25%, var(--border));
+  background: color-mix(in srgb, #b54735 8%, var(--surface));
+  color: #a33e30;
+}
+
+.evaluation-diagnostic-content details {
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+  background: var(--surface);
+}
+
+.evaluation-diagnostic-content summary {
+  width: fit-content;
+  cursor: pointer;
+  padding: 7px 13px;
+  color: var(--primary);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.evaluation-diagnostic-content summary:hover {
+  text-decoration: underline;
+}
+
+.evaluation-diagnostic dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+  padding: 8px 13px 12px;
+}
+
+.evaluation-diagnostic dl > div {
+  min-width: 0;
+}
+
+.evaluation-diagnostic dt {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.evaluation-diagnostic dd {
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: var(--foreground);
+  font-family: "DM Mono", ui-monospace, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .evaluation-review-form {
   padding-top: 16px;
   border-top: 1px solid var(--border);
@@ -331,7 +483,8 @@
   }
 
   .evaluation-form,
-  .evaluation-compare {
+  .evaluation-compare,
+  .evaluation-diagnostic dl {
     grid-template-columns: 1fr;
   }
 

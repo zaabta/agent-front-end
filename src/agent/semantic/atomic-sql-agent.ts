@@ -33,6 +33,7 @@ export async function runAtomicSqlQuestion(input: {
   privacy: Pick<PrivacyGateway, 'setDestination' | 'setExecutionStage' | 'restoreForTool' | 'allowValues' | 'invoke'>;
   consumeLlmCall?: () => void;
   onUsage?: (record: GraphUsage) => Promise<void> | void;
+  onDiagnostic?: (event: Record<string, unknown>) => void;
   model?: { withStructuredOutput: (...args: any[]) => any };
 }) {
   const catalog = input.service.getSchemaCatalog();
@@ -79,9 +80,11 @@ export async function runAtomicSqlQuestion(input: {
   }) | undefined;
   let resultScope: z.infer<typeof sqlCheckSchema>['resultScope'] = 'unknown';
   const exhausted = (reason = 'candidate_or_time_budget') => {
-    console.info(JSON.stringify({ event: 'atomic_sql_attempts_exhausted', requestId: input.requestId,
+    const diagnostic = { event: 'atomic_sql_attempts_exhausted', requestId: input.requestId,
       reason, candidateAttempts: attempt, generationAttempts,
-      deadlineReached: performance.now() >= repairDeadline }));
+      deadlineReached: performance.now() >= repairDeadline };
+    console.info(JSON.stringify(diagnostic));
+    input.onDiagnostic?.(diagnostic);
     return Object.assign(new Error('SQL_ANALYTICS_FAILED'), { code: 'SQL_ANALYTICS_FAILED', recoverable: true });
   };
   // Repair hints describe the validator contract, never grant additional access.
@@ -149,19 +152,23 @@ export async function runAtomicSqlQuestion(input: {
       : /^SQL_/.test(code) && code !== 'SQL_QUERY_INVALID' &&
         !['SQL_QUERY_CANCELLED', 'SQL_PARSER_VERSION_MISMATCH', 'SQL_ANALYTICS_FAILED', 'SQL_RESULT_LIMIT_EXCEEDED', 'SQL_RESULT_SIZE_LIMIT_EXCEEDED'].includes(code);
     if (!repairable) {
-      console.info(JSON.stringify({ event: 'atomic_sql_execution_failed', requestId: input.requestId,
-        attempt: attempt + 1, phase, errorCode: code, databaseCode, astNodeType }));
+      const diagnostic = { event: 'atomic_sql_execution_failed', requestId: input.requestId,
+        attempt: attempt + 1, phase, errorCode: code, databaseCode, astNodeType };
+      console.info(JSON.stringify(diagnostic));
+      input.onDiagnostic?.(diagnostic);
       throw error;
     }
     input.privacy.allowValues([code, ...(databaseCode ? [databaseCode] : []), ...(astNodeType ? [astNodeType] : []), ...(fieldPath ? [fieldPath] : [])]);
     feedback.push({ sql: generated.sql, parameterCount: generated.parameters.length, code,
       ...(databaseCode ? { databaseCode } : {}), ...(astNodeType ? { astNodeType } : {}), ...(fieldPath ? { fieldPath } : {}),
       ...(repairHints[code] ? { repairGuidance: repairHints[code] } : {}) });
-    console.info(JSON.stringify({ event: 'atomic_sql_query_rejected', requestId: input.requestId, attempt: attempt + 1, phase, errorCode: code,
+    const diagnostic = { event: 'atomic_sql_query_rejected', requestId: input.requestId, attempt: attempt + 1, phase, errorCode: code,
       ...(astNodeType ? { astNodeType } : {}), ...(fieldPath ? { fieldPath } : {}),
+      ...(databaseCode ? { databaseCode } : {}), durationMs: Math.round(performance.now() - startedAt) };
+    console.info(JSON.stringify({ ...diagnostic,
       sqlStructure: await describeAtomicSqlStructure(rejected.restored.sql),
-      generatedSqlStructure: await describeAtomicSqlStructure(generated.sql),
-      ...(databaseCode ? { databaseCode } : {}), durationMs: Math.round(performance.now() - startedAt) }));
+      generatedSqlStructure: await describeAtomicSqlStructure(generated.sql) }));
+    input.onDiagnostic?.(diagnostic);
     attempt++;
     if (attempt >= maxCandidates || generationAttempts >= maxGenerationCalls || performance.now() >= repairDeadline) throw exhausted();
     return { next: 'repair' as const };
@@ -205,11 +212,13 @@ export async function runAtomicSqlQuestion(input: {
       latencyMs: Math.round(performance.now() - startedAt), status: 'success' });
     if (checked.parsed.decision === 'reject') {
       input.privacy.allowValues(checked.parsed.issueCodes);
-      console.info(JSON.stringify({ event: 'atomic_sql_review_rejected', requestId: input.requestId,
+      const diagnostic = { event: 'atomic_sql_review_rejected', requestId: input.requestId,
         attempt: attempt + 1, issueCodes: checked.parsed.issueCodes,
+        hasRepairGuidance: Boolean(checked.parsed.repairGuidance?.trim()) };
+      console.info(JSON.stringify({ ...diagnostic,
         sqlStructure: await describeAtomicSqlStructure(restored.sql),
-        generatedSqlStructure: await describeAtomicSqlStructure(generated.sql),
-        hasRepairGuidance: Boolean(checked.parsed.repairGuidance?.trim()) }));
+        generatedSqlStructure: await describeAtomicSqlStructure(generated.sql) }));
+      input.onDiagnostic?.(diagnostic);
       feedback.push({ sql: generated.sql, parameterCount: generated.parameters.length,
         code: `LLM_SQL_REVIEW_REJECTED:${checked.parsed.issueCodes.join(',') || 'other'}`,
         ...(checked.parsed.repairGuidance?.trim() ? { repairGuidance: checked.parsed.repairGuidance.trim() } : {}) });

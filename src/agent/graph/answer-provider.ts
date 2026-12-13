@@ -98,8 +98,13 @@ export function createAnswerProvider(deps: {
   privacy: Pick<PrivacyGateway, 'protectEvidence' | 'restoreForAnswer' | 'authorizeLocalDerivation' | 'protectDerivedMeasure' | 'mask' | 'setDestination' | 'allowValues' | 'invoke' | 'setExecutionStage'>;
   model?: import('./graph-model-types.js').AnswerModel;
   onUsage?: (record: GraphUsage) => Promise<void> | void;
+  onDiagnostic?: (event: Record<string, unknown>) => void;
   resolveDocumentClassifications?: (ids: string[], tenantId: string) => Promise<Map<string, string>>;
 }) {
+  const reportDiagnostic = (event: Record<string, unknown>) => {
+    console.info(JSON.stringify(event));
+    try { deps.onDiagnostic?.(event); } catch { /* Diagnostics must not alter execution. */ }
+  };
   return async (state: {
     route: 'conversation' | 'workspace'; plan?: AgentPlan; message: string; history: Turn[];
     memories: Array<{ category: string; content: string }>; catalog: ToolCatalogEntry[]; toolResults: ToolEvidenceResult[];
@@ -123,8 +128,8 @@ export function createAnswerProvider(deps: {
     // Compute only on explicitly authorized aggregate operands, never on
     // restored references. A pair-specific policy approves their comparability.
     const local = evaluateLocalMeasure(state, plan, prepared.promptResults.length, deps.privacy);
-    console.info(JSON.stringify({ event: 'agent_local_measure_gate', requestId: state.requestId,
-      status: local.status, ...(local.status === 'skipped' ? { reason: local.reason } : {}) }));
+    reportDiagnostic({ event: 'agent_local_measure_gate', requestId: state.requestId,
+      status: local.status, ...(local.status === 'skipped' ? { reason: local.reason } : {}) });
     if (local.status === 'ok' && prepared.promptResults[0]?.toolId === 'sql_analytics') {
       const item = prepared.promptResults[0];
       item.result = { ...item.result, localMeasure: { kind: local.kind, value: local.value } };
@@ -136,27 +141,37 @@ export function createAnswerProvider(deps: {
       (plan.evidenceAssessment?.status === 'partial' || plan.evidenceAssessment?.status === 'insufficient'));
     // Exhaustive SQL lists do not need a model to copy every cell. Keep the
     // original privacy-protected result and restore only selected fields locally.
-    if (state.route === 'workspace' && plan.operation === 'respond' && plan.allRows &&
+    const canRenderCompleteRows = state.route === 'workspace' && plan.operation === 'respond' && plan.allRows &&
         plan.evidenceAssessment?.status === 'sufficient' && plan.evidenceAssessment.evidenceIds.length === 1 &&
-        state.toolResults.length === 1 && prepared.promptResults.length === 1 && !incomplete) {
+        state.toolResults.length === 1 && prepared.promptResults.length === 1 && !incomplete;
+    if (canRenderCompleteRows) {
       const entry = state.toolResults[0];
       const item = prepared.promptResults[0];
+      let renderRejection: string | undefined;
       const answer = renderCompleteRows({ raw: entry.result, protectedResult: item?.result,
-        fields: plan.allRows.fields,
+        fields: plan.allRows?.fields ?? [],
         authorized: entry.name === 'sql_analytics' && item?.toolId === 'sql_analytics' &&
           entry.scope?.tenantId === state.principal.tenantId && entry.scope?.userId === state.principal.userId &&
           entry.execution?.status === 'completed' && entry.execution.evidence.authorization === 'authorized' &&
           entry.execution.evidence.completeness === 'complete',
-        restore: value => deps.privacy.restoreForAnswer(value) });
+        restore: value => deps.privacy.restoreForAnswer(value),
+        onReject: (reason) => { renderRejection = reason; } });
       if (answer !== undefined) {
         const count = (entry.result as { rowCount: number }).rowCount;
-        console.info(JSON.stringify({ event: 'agent_answer_completeness', requestId: state.requestId,
-          requested: true, verifiable: true, requiredRows: count, missingRows: 0, mode: 'deterministic_table' }));
+        reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId,
+          mode: 'deterministic_table', reason: 'complete_authorized_rows', rows: count });
+        reportDiagnostic({ event: 'agent_answer_completeness', requestId: state.requestId,
+          requested: true, verifiable: true, requiredRows: count, missingRows: 0, mode: 'deterministic_table' });
         await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
         return { answer, evidenceReferences: [], sources: [], persistenceSources: prepared.sources,
           citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const,
           outcome: 'success' as const, llmCalls: state.llmCalls };
       }
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId,
+        mode: 'structured_llm', reason: renderRejection ?? 'complete_row_rendering_unavailable' });
+    } else {
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId,
+        mode: 'structured_llm', reason: plan.allRows ? 'complete_row_contract_not_met' : 'model_answer_selected' });
     }
     // Bound the serialized evidence, not individual strings or opaque references.
     const evidenceBudget = Math.max(1, Math.floor((state.runtime.answer.maxContextChars ?? 16_000) * 0.6));
@@ -246,13 +261,13 @@ export function createAnswerProvider(deps: {
         typeof row?.[field] === 'string' && cellBindings.has(row[field] as string) ? row[field] as string : '')) : [];
     const coverageReady = coverageRows.length > 0 && coverageRows.every(row => row.length > 0 && row.every(Boolean));
     const protectedResults = JSON.stringify(useBindings ? boundResults : boundedResults);
-    console.info(JSON.stringify({ event: 'agent_answer_evidence_diagnostic', requestId: state.requestId,
+    reportDiagnostic({ event: 'agent_answer_evidence_diagnostic', requestId: state.requestId,
       evidenceBudget, evidenceChars: protectedResults.length, evidenceOmitted, useBindings,
       bindingCount: cellBindings.size,
       input: state.toolResults.filter(item => item.name === 'sql_analytics').map(item => ({
         cached: !item.execution, ...summarizeRows(item.result) })),
       protected: prepared.promptResults.filter(item => item?.toolId === 'sql_analytics').map(item => summarizeRows(item?.result)),
-      included: boundedResults.filter(item => item?.toolId === 'sql_analytics').map(item => summarizeRows(item?.result)) }));
+      included: boundedResults.filter(item => item?.toolId === 'sql_analytics').map(item => summarizeRows(item?.result)) });
     const sourceIds = [...new Set(prepared.references.map(({ evidenceId }) => evidenceId))]
       .filter((id) => boundedResults.some((item: any) => item?.evidenceId === id ||
         item?.result?.hits?.some((hit: any) => hit.evidenceId === id) ||
@@ -305,17 +320,17 @@ export function createAnswerProvider(deps: {
       requestId: state.requestId, role: 'ANSWER', usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
       latencyMs: performance.now() - startedAt, status: 'success'
     });
-    console.info(JSON.stringify({ event: 'agent_answer_completeness', requestId: state.requestId,
+    reportDiagnostic({ event: 'agent_answer_completeness', requestId: state.requestId,
       requested: coverageRequested, verifiable: coverageReady, requiredRows: coverageRows.length,
-      missingRows: coverageReady ? missingRowBindings(result.parsed.answer, coverageRows).length : null }));
+      missingRows: coverageReady ? missingRowBindings(result.parsed.answer, coverageRows).length : null });
     // Resolve only addresses from the bounded, privacy-protected evidence.
     const boundAnswer = result.parsed.answer.replace(cellPattern, (id) => cellBindings.get(id) ?? id);
     const answer = deps.privacy.restoreForAnswer(boundAnswer);
-    console.info(JSON.stringify({ event: 'agent_answer_binding_diagnostic', requestId: state.requestId,
+    reportDiagnostic({ event: 'agent_answer_binding_diagnostic', requestId: state.requestId,
       answerStatus: result.parsed.answerStatus ?? 'not_reported',
       cellReferencesUsed: (result.parsed.answer.match(cellPattern) ?? []).length,
       protectedReferencesUsed: (boundAnswer.match(referencePattern) ?? []).length,
-      evidenceStatus: plan.evidenceAssessment?.status ?? 'not_assessed' }));
+      evidenceStatus: plan.evidenceAssessment?.status ?? 'not_assessed' });
     // Never publish internal protocol markers, even if the provider invents one.
     if (/⟪ICN_(?:MASKED_VALUE|TRUSTED_METADATA)_|⟦VALUE:|\[FR_|ICNCELL_/.test(answer))
       throw new Error('ANSWER_UNRESOLVED_PROTECTED_REFERENCE');
