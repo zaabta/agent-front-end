@@ -80,7 +80,9 @@ export function AgentAnswer({
           source.toLocaleLowerCase(),
       ),
   );
-  const answerText = readableAgentText(content);
+  const answerText = mapOutsideCodeFences(readableAgentText(content), (part) =>
+    part.replace(/⟦([^:⟧]+):\s*([^:⟧]*)⟧/g, "$2"),
+  );
   const displayText = inlineLineChartMarkdown(answerText) ?? answerText;
   const complexMarkdown =
     /(^|\n)\s*\|.*\n\s*\|[-: |]+\|/m.test(displayText) ||
