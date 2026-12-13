@@ -279,6 +279,39 @@ export function inlineLineChartMarkdown(source: string): string | null {
   return null;
 }
 
+function parseAsciiComparisonChart(source: string): MarkdownChartData | null {
+  if (source.length > 20_000) return null;
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const heading = /^(.+?)\s+⟶\s+(.+?)\s+──\s+(.+?)$/.exec(lines.shift() ?? "");
+  if (!heading || !lines.length || lines.length > 40) return null;
+
+  const numeric = String.raw`[+\-−﹣－]?\p{Nd}[\p{Nd}\s.,\u00a0\u202f٫٬]*\p{Nd}|[+\-−﹣－]?\p{Nd}`;
+  const rowPattern = new RegExp(
+    `^(?<label>.+?)\\s{2,}(?<first>${numeric})\\s+──\\s+(?<second>${numeric})(?:\\s+\\([^\\r\\n]*\\))?$`,
+    "u",
+  );
+  const rows = lines.map((line) => {
+    const match = rowPattern.exec(line);
+    const first = match?.groups?.first ? parseChartNumber(match.groups.first.trim()) : null;
+    const second = match?.groups?.second ? parseChartNumber(match.groups.second.trim()) : null;
+    return match?.groups?.label && first !== null && second !== null
+      ? { label: match.groups.label.trim(), first, second }
+      : null;
+  });
+  if (rows.some((row) => !row)) return null;
+
+  const chart = chartSchema.safeParse({
+    type: "bar",
+    labels: rows.map((row) => row!.label),
+    xAxisLabel: heading[1].trim(),
+    series: [
+      { name: heading[2].trim(), values: rows.map((row) => row!.first) },
+      { name: heading[3].trim(), values: rows.map((row) => row!.second) },
+    ],
+  });
+  return chart.success ? chart.data : null;
+}
+
 function parseAsciiBarChart(source: string): MarkdownChartData | null {
   if (source.length > 20_000) return null;
   const lines = source.split(/\r?\n/).filter((line) => line.trim());
@@ -923,7 +956,8 @@ export function MarkdownChartPre({
       : code.language === "mermaid"
         ? parseMermaidPieChart(source) ?? parseMermaidXyChart(source)
       : ["text", "txt", "plaintext"].includes(code.language)
-        ? parseAsciiDotChart(source) ??
+        ? parseAsciiComparisonChart(source) ??
+          parseAsciiDotChart(source) ??
           parseAsciiSingleDotChart(source) ??
           parseAsciiBarChart(source)
         : null;
@@ -931,7 +965,8 @@ export function MarkdownChartPre({
   }
   const chart = codeFences.length
     ? null
-    : parseAsciiDotChart(childText(children).trim()) ??
+    : parseAsciiComparisonChart(childText(children).trim()) ??
+      parseAsciiDotChart(childText(children).trim()) ??
       parseAsciiSingleDotChart(childText(children).trim()) ??
       parseAsciiBarChart(childText(children).trim());
   return chart ? (
