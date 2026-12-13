@@ -611,3 +611,31 @@ model CustomToolExecution {
   @@index([conversationId, createdAt(sort: Desc)])
   @@map("custom_tool_executions")
 }
+
+model AgentEvaluationCase {
+  id String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id")
+  userId String @map("user_id")
+  title String
+  suite String
+  question String @db.Text
+  expected String @db.Text
+  capability String
+  createdAt DateTime @default(now()) @map("created_at")
+  @@index([tenantId, userId, createdAt])
+  @@map("agent_evaluation_cases")
+}
+
+model AgentEvaluationRun {
+  id String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id")
+  userId String @map("user_id")
+  caseId String @map("case_id") @db.Uuid
+  snapshot Json
+  result Json
+  verdict String @default("pending")
+  notes String @default("") @db.Text
+  createdAt DateTime @default(now()) @map("created_at")
+  @@index([tenantId, userId, createdAt])
+  @@map("agent_evaluation_runs")
+}

@@ -195,11 +195,13 @@
   width: 31px;
   height: 31px;
   color: var(--primary);
-  background: #fff1e3;
   border-radius: 10px;
   flex: none;
   place-items: center;
   display: grid;
+}
+.mini-mark {
+  background: #fff1e3;
 }
 .brand-mark {
   width: 38px;
@@ -2399,7 +2401,6 @@
   background: color-mix(in srgb, var(--primary) 7%, var(--surface));
   color: var(--primary);
 }
-html[data-theme="dark"] .brand-mark,
 html[data-theme="dark"] .mini-mark {
   background: #35291e;
 }

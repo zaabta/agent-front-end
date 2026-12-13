@@ -93,6 +93,7 @@ import { APP_DOCUMENT_STATUS, DOCUMENT_LIST_STATUSES } from "./features/document
 import { AgentCitations } from "./features/agent/AgentCitations";
 import { AgentAnswer, readableAgentText } from "./features/agent/AgentAnswer";
 import { UserManagement } from "./features/users/UserManagement";
+import { EvaluationPage } from "./features/evaluation/EvaluationPage";
 import { LlmManagement } from "./features/settings/LlmManagement";
 import { CustomTools } from "./features/tools/CustomTools";
 import { ConnectionProfiles } from "./features/tools/ConnectionProfiles";
@@ -107,6 +108,7 @@ import { privacyLocale, privacyText } from "./features/privacy/privacy.i18n";
 type Page =
   | "Overview"
   | "AI Agent"
+  | "Evaluation"
   | "Tools"
   | "Connection Profiles"
   | "MCP Server"
@@ -139,6 +141,7 @@ const navGroups: {
     label: "AGENT STUDIO",
     items: [
       { label: "Tools", icon: Wrench, path: "/agent-studio/tools" },
+      { label: "Evaluation", icon: Activity, path: "/evaluation" },
     ],
   },
   {
@@ -680,6 +683,7 @@ function Shell() {
             <Route path="/" element={<Overview />} />
             <Route path="/agent" element={<Agent />} />
             <Route path="/agent-studio/tools" element={<CustomTools />} />
+            <Route path="/evaluation" element={<EvaluationPage />} />
             <Route path="/agent-studio/connections" element={<ConnectionProfiles />} />
             <Route path="/admin/mcp-server" element={<McpServerManagement />} />
             <Route path="/agent-studio/mcp-clients" element={<McpClients />} />
@@ -772,7 +776,7 @@ function useAdminAccess() {
     staleTime: 300_000,
     retry: 0,
   });
-  return canViewWorkerMonitoring(auth.session?.identity.role ?? account.data?.role);
+  return canViewWorkerMonitoring(account.data?.role ?? auth.session?.identity.role);
 }
 function Overview() {
   const healthQuery = useQuery({

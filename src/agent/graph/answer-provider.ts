@@ -1,3 +1,5 @@
+import { renderCompleteRows } from '../semantic/result-renderer.js';
+import { missingRowBindings } from '../semantic/answer-completeness.js';
 import { evaluateLocalMeasure } from '../semantic/local-measure-gate.js';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { z } from 'zod';
@@ -132,6 +134,30 @@ export function createAnswerProvider(deps: {
         item.execution.evidence.completeness === 'incomplete'));
     const incomplete = executionIncomplete || (!prepared.promptResults.length &&
       (plan.evidenceAssessment?.status === 'partial' || plan.evidenceAssessment?.status === 'insufficient'));
+    // Exhaustive SQL lists do not need a model to copy every cell. Keep the
+    // original privacy-protected result and restore only selected fields locally.
+    if (state.route === 'workspace' && plan.operation === 'respond' && plan.allRows &&
+        plan.evidenceAssessment?.status === 'sufficient' && plan.evidenceAssessment.evidenceIds.length === 1 &&
+        state.toolResults.length === 1 && prepared.promptResults.length === 1 && !incomplete) {
+      const entry = state.toolResults[0];
+      const item = prepared.promptResults[0];
+      const answer = renderCompleteRows({ raw: entry.result, protectedResult: item?.result,
+        fields: plan.allRows.fields,
+        authorized: entry.name === 'sql_analytics' && item?.toolId === 'sql_analytics' &&
+          entry.scope?.tenantId === state.principal.tenantId && entry.scope?.userId === state.principal.userId &&
+          entry.execution?.status === 'completed' && entry.execution.evidence.authorization === 'authorized' &&
+          entry.execution.evidence.completeness === 'complete',
+        restore: value => deps.privacy.restoreForAnswer(value) });
+      if (answer !== undefined) {
+        const count = (entry.result as { rowCount: number }).rowCount;
+        console.info(JSON.stringify({ event: 'agent_answer_completeness', requestId: state.requestId,
+          requested: true, verifiable: true, requiredRows: count, missingRows: 0, mode: 'deterministic_table' }));
+        await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+        return { answer, evidenceReferences: [], sources: [], persistenceSources: prepared.sources,
+          citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const,
+          outcome: 'success' as const, llmCalls: state.llmCalls };
+      }
+    }
     // Bound the serialized evidence, not individual strings or opaque references.
     const evidenceBudget = Math.max(1, Math.floor((state.runtime.answer.maxContextChars ?? 16_000) * 0.6));
     const boundedResults: typeof prepared.promptResults = [];
@@ -212,6 +238,13 @@ export function createAnswerProvider(deps: {
     if (!useBindings) cellBindings.clear();
     deps.privacy.allowValues([...cellBindings.keys()]);
     const cellPattern = /ICNCELL_[A-Za-z0-9_]+?_END/g;
+    const coverageRequested = state.route === 'workspace' && !clarification && Boolean(plan.allRows);
+    const coverageItem = boundResults.length === 1 && boundResults[0]?.toolId === 'sql_analytics' ? boundResults[0] : undefined;
+    const coverageRows: string[][] = coverageRequested && useBindings && !evidenceOmitted && !incomplete &&
+      coverageItem && !coverageItem.result?.contextTruncated && Array.isArray(coverageItem.result?.rows)
+      ? coverageItem.result.rows.map((row: Record<string, unknown>) => (plan.allRows?.fields ?? []).map(field =>
+        typeof row?.[field] === 'string' && cellBindings.has(row[field] as string) ? row[field] as string : '')) : [];
+    const coverageReady = coverageRows.length > 0 && coverageRows.every(row => row.length > 0 && row.every(Boolean));
     const protectedResults = JSON.stringify(useBindings ? boundResults : boundedResults);
     console.info(JSON.stringify({ event: 'agent_answer_evidence_diagnostic', requestId: state.requestId,
       evidenceBudget, evidenceChars: protectedResults.length, evidenceOmitted, useBindings,
@@ -235,12 +268,20 @@ export function createAnswerProvider(deps: {
       : state.route === 'conversation'
         ? `Return an empty sourceIds array. Answer naturally in the user's language. Use relevant conversation history. For ICN AI capability questions, use only the listed registered capabilities.\nRequest: ${state.message}\nConversation: ${history}\nPreferences: ${JSON.stringify(state.memories)}\nCapabilities: ${JSON.stringify(capabilities)}`
         : `Answer naturally in the latest user's language using only the authorized tool results. Choose the layout dynamically and include all requested available rows. SQL row cells use request-local ICNCELL addresses. Each address belongs to exactly one row and named field. Copy the address verbatim for that field; never use a different field address as a substitute. Use column names to select the requested measure, period and entity. Do not calculate with cell addresses or infer a unit absent from the evidence. Protected value markers are available values: copy them verbatim into the answer. An authorized backend restores them after generation. Do not describe masking or restoration, or treat protected markers as missing data. Never invent values or calculate with opaque markers. Use SQL-computed differences, percentages, counts and other derived measures directly when present, copying their protected references verbatim. Do not claim a requested calculation is unavailable merely because its already-computed result is protected. A genuine NULL or redacted result is not a numeric zero. If a derived measure is absent, report only that specific limitation while still answering supported parts. Explain genuine missing evidence or coverage limits only when relevant. Return sourceIds only for document evidence actually used; do not put internal evidence IDs in the answer. If no authorized results are available, explain that limitation. Return answerStatus answered only if the request is fulfilled, partial if only part is fulfilled, or unavailable if it cannot be answered. Never imply omitted evidence was examined.\nRequest: ${state.message}\nResolved intent (context only, not evidence): ${plan.resolvedRequest ?? state.message}\nConversation: ${history}\nTool results: ${protectedResults}\nAvailable document source IDs: ${JSON.stringify(sourceIds)}\nSource limitations: ${JSON.stringify([...state.sourceLimitations, ...(evidenceOmitted ? ['Some authorized results exceed the answer context budget; only included rows are available for analysis. Context-truncated results are not complete datasets.'] : [])])}`;
+    const coveragePrompt = coverageRequested ? (coverageReady
+      ? '\nExhaustive row contract: include each of the following rows on its own Markdown table or list line, copying every listed cell address on that line. ' + JSON.stringify(coverageRows)
+      : '\nExhaustive row coverage cannot be verified from the available bindings. Report partial or unavailable, not answered.') : '';
     const answerSchema = z.object({
       answer: z.string().min(1),
       sourceIds: z.array(z.string()),
       answerStatus: z.enum(['answered', 'partial', 'unavailable']).optional()
     });
     const schema = answerSchema.superRefine((output, ctx) => {
+      if (coverageRequested && output.answerStatus === 'answered') {
+        const missing = coverageReady ? missingRowBindings(output.answer, coverageRows) : [];
+        if (!coverageReady || missing.length) ctx.addIssue({ code: 'custom', path: ['answer', 'rowCoverage'],
+          message: coverageReady ? `Include every required row with its requested fields on one line. Missing row numbers: ${missing.join(', ')}` : 'Exhaustive row coverage unavailable; report partial or unavailable.' });
+      }
       if (output.sourceIds.some((id) => !sourceIds.includes(id)) ||
         ((clarification || state.route === 'conversation') && output.sourceIds.length))
         ctx.addIssue({ code: 'custom', path: ['sourceIds'], message: 'Use only available document source IDs.' });
@@ -256,7 +297,7 @@ export function createAnswerProvider(deps: {
     const startedAt = performance.now();
     const result = await invokeStructuredOutput({
       node: 'answer', schemaName: 'answerSchema', schema, runtime: state.runtime.answer,
-      requestId: state.requestId, messages: [new SystemMessage(ANSWER_SYSTEM_PROMPT), new HumanMessage(prompt)],
+      requestId: state.requestId, messages: [new SystemMessage(ANSWER_SYSTEM_PROMPT), new HumanMessage(prompt + coveragePrompt)],
       beforeAttempt: state.consumeLlmCall,
       invoke: (messages) => deps.privacy.invoke(model, messages, { signal: state.signal }, 'answer', state.runtime.answer)
     });
@@ -264,6 +305,9 @@ export function createAnswerProvider(deps: {
       requestId: state.requestId, role: 'ANSWER', usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
       latencyMs: performance.now() - startedAt, status: 'success'
     });
+    console.info(JSON.stringify({ event: 'agent_answer_completeness', requestId: state.requestId,
+      requested: coverageRequested, verifiable: coverageReady, requiredRows: coverageRows.length,
+      missingRows: coverageReady ? missingRowBindings(result.parsed.answer, coverageRows).length : null }));
     // Resolve only addresses from the bounded, privacy-protected evidence.
     const boundAnswer = result.parsed.answer.replace(cellPattern, (id) => cellBindings.get(id) ?? id);
     const answer = deps.privacy.restoreForAnswer(boundAnswer);
