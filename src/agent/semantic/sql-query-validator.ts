@@ -14,6 +14,7 @@ export type ValidatedSql = {
   parameters: SqlParameter[];
   limit: number;
   hasOrdering: boolean;
+  resultStructure: { ordering: Array<{ column: string | null; direction: 'asc' | 'desc' | 'unknown' }>; grouped: boolean; distinct: boolean };
   columns: Array<{ name: string; type: string; format?: string; classification: 'INTERNAL' | 'AGGREGATE' }>;
 };
 export type SqlStructureSummary = {
@@ -336,7 +337,19 @@ export async function validateAtomicSql(
     };
   });
   if (finalResultLimit === undefined) fail('SQL_RESULT_LIMIT_REQUIRED');
-  return { sql, parameters, limit: finalResultLimit, hasOrdering: Array.isArray(root.SelectStmt.sortClause) && root.SelectStmt.sortClause.length > 0, columns };
+  const ordering: ValidatedSql['resultStructure']['ordering'] = (root.SelectStmt.sortClause ?? []).map((entry: unknown) => {
+    const sort = oneNode(entry)?.[1];
+    const ref = oneNode(sort?.node);
+    const fields = ref?.[0] === 'ColumnRef' ? ref[1].fields : undefined;
+    const name = Array.isArray(fields) && fields.length === 1 ? str(fields[0]) : undefined;
+    // Only identify unambiguous projected aliases. Other expressions remain unknown.
+    const column = name && columns.some((item) => item.name === name) ? name : null;
+    const direction = sort?.sortby_dir === 'SORTBY_DESC' ? 'desc' :
+      sort?.sortby_dir === 'SORTBY_ASC' || sort?.sortby_dir === 'SORTBY_DEFAULT' || sort?.sortby_dir === undefined ? 'asc' : 'unknown';
+    return { column, direction };
+  });
+  return { sql, parameters, limit: finalResultLimit, hasOrdering: ordering.length > 0, columns,
+    resultStructure: { ordering, grouped: Boolean(root.SelectStmt.groupClause?.length), distinct: Boolean(root.SelectStmt.distinctClause?.length) } };
 
   function readFrom(value: unknown, scope: Scope, depth: number): Source {
     if (depth > MAX_AST_DEPTH) fail('SQL_AST_DEPTH_EXCEEDED');

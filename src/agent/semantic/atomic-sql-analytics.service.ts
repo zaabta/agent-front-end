@@ -163,7 +163,7 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
       return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
         limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
-        orderedTopNEligible: validated.hasOrdering };
+        orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;

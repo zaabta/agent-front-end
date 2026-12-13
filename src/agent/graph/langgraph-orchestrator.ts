@@ -98,7 +98,8 @@ function cachedToolResults(evidence: CachedToolEvidence[], principal: AuthPrinci
     name: item.toolId, kind: 'tool', capturedAt: item.capturedAt, invocationId: item.invocationId,
     classification: item.classification, version: item.version, input: item.input, inputSchema: item.inputSchema,
     result: item.data, outputSchema: item.outputSchema,
-    scope: { tenantId: principal.tenantId, userId: principal.userId },
+    scope: item.scope ?? { tenantId: principal.tenantId, userId: principal.userId },
+    ...(item.scope && item.execution ? { execution: item.execution } : {}),
   }));
 }
 
@@ -130,6 +131,8 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
       continue;
     }
     latest.push({
+      ...(entry.scope ? { scope: entry.scope } : {}),
+      ...(entry.execution ? { execution: entry.execution } : {}),
       toolId: entry.name,
       version: entry.version as number,
       input,
@@ -260,17 +263,25 @@ export function createLangGraphOrchestrator(deps: {
       planned.plan.contextRelevant && assessment?.status === 'sufficient' && !state.toolResults.length
       ? cachedToolResults((state.toolEvidence ?? []).filter((item, index) =>
           selectedIds.has(`P${index + 1}`) &&
+          (!item.scope || (item.scope.tenantId === state.principal.tenantId && item.scope.userId === state.principal.userId)) &&
           catalog.some((tool) => tool.id === item.toolId && tool.version === item.version) &&
           !(item.data as { contextTruncated?: boolean } | null)?.contextTruncated), state.principal)
       : state.toolResults;
-    const effectivePlan = planned.plan;
+    const selectedPriorIds = (state.toolEvidence ?? []).map((_, index) => `P${index + 1}`).filter(id => selectedIds.has(id));
+    const remapLocal = planned.plan.localMeasure?.evidenceId.startsWith('P') &&
+      !state.toolResults.length && priorToolResults.length === 1 && selectedPriorIds.length === 1 &&
+      planned.plan.localMeasure.evidenceId === selectedPriorIds[0] && priorToolResults[0].execution;
+    const effectivePlan = { ...planned.plan,
+      ...(remapLocal ? { localMeasure: { ...planned.plan.localMeasure!, evidenceId: 'T1' },
+        evidenceAssessment: { ...assessment!, evidenceIds: ['T1'] } } : {}),
+      ...(planned.plan.resolvedRequest ? {} : state.plan?.resolvedRequest ? { resolvedRequest: state.plan.resolvedRequest } : {}) };
     const pendingIntent = state.pendingToolCall?.kind === 'intent' ? state.pendingToolCall : null;
     if (pendingIntent && !effectivePlan.pendingDisposition)
       throw new Error('INTENT_DISPOSITION_REQUIRED');
     if (pendingIntent && effectivePlan.pendingDisposition === 'resume' &&
       ['retrieve', 'registered_tool', 'sequence'].includes(effectivePlan.operation) && !effectivePlan.resolvedRequest)
       throw new Error('RESOLVED_REQUEST_REQUIRED');
-    const rawSelections = plannedToolSelections(effectivePlan, effectivePlan.resolvedRequest ?? state.message);
+    const rawSelections = plannedToolSelections(effectivePlan, effectivePlan.resolvedRequest ?? state.plan?.resolvedRequest ?? state.message);
     let candidates = rawSelections;
     let priorAttempts = state.attemptedToolCalls;
     const failedCall = state.lastToolFailure;
@@ -307,6 +318,8 @@ export function createLangGraphOrchestrator(deps: {
           route: state.route, selectedToolId: id, reason: 'identical_invocation_already_attempted' }));
         return false;
       }
+      // Also deduplicate selections queued by this same plan.
+      attempted.add(key);
       return true;
     });
     const duplicateOnly = rawSelections.length > 0 && !pendingSelections.length &&
@@ -430,7 +443,8 @@ export function createLangGraphOrchestrator(deps: {
     const nextSelections = state.pendingSelections.slice(1);
     const doc = result.result.kind === 'documents' ? result.result.result as any : undefined;
     const noDocHits = result.result.name === 'documentSearch' && !doc?.hits?.length;
-    let recoveryContext = state.recoveryContext;
+    // Recovery describes the latest execution, not a previously resolved failure.
+    let recoveryContext: PlannerState['recoveryContext'] = undefined;
     if (noDocHits && nextSelections.length === 0) {
       const args = selection.args as Record<string, unknown>;
       const hasAuthorizedCandidates = Number(doc?.diagnostics?.candidateDocumentCount ?? 0) > 0;
@@ -467,13 +481,24 @@ export function createLangGraphOrchestrator(deps: {
   };
   const afterToolExecution = (state: typeof GraphState.State) => {
     const latest = state.toolResults.at(-1);
-    const needsAgent = state.lastToolFailure !== undefined ||
+    // A completed read-only invocation is not proof that the request is covered.
+    // Reassess once the queued actions finish, retaining the existing budgets.
+    const lastSelection = state.attemptedToolCalls.at(-1);
+    const completedReadOnly = state.catalog.some((tool) => tool.readOnly === true &&
+      lastSelection?.startsWith(`${tool.id}:`));
+    const evidence = latest?.execution?.evidence;
+    // Only bypass reassessment when the tool explicitly verifies complete intent coverage.
+    const verifiedCoverage = latest?.execution?.status === 'completed' &&
+      evidence?.authorization === 'authorized' && evidence.completeness === 'complete' &&
+      evidence.intentSatisfied === true && evidence.answerVerified === 'verified' &&
+      state.executionAttempts === 1 && state.plan?.operation === 'registered_tool';
+    const needsAgent = (completedReadOnly && !verifiedCoverage) || state.lastToolFailure !== undefined ||
       latest?.execution?.evidence.completeness === 'incomplete' || latest?.sourceLimitations?.length ||
       state.recoveryContext?.category === 'DOCUMENT_SEARCH_RETURNED_NO_HITS';
     const destination = state.terminationReason || state.executionAttempts >= MAX_TOOL_EXECUTIONS
       ? 'answer_provider'
       : state.pendingSelections.length ? 'tool_executor'
-        : needsAgent && state.planningAttempts < MAX_PLANNING_ITERATIONS && state.llmCalls < MAX_REQUEST_LLM_CALLS
+        : needsAgent && state.planningAttempts < MAX_PLANNING_ITERATIONS && state.llmCalls < MAX_REQUEST_LLM_CALLS - 3 && !state.signal.aborted
           ? 'agent' : 'answer_provider';
     console.info(JSON.stringify({ event: 'agent_graph_transition', from: 'tool_executor', to: destination,
       requestId: state.requestId, planningIteration: state.planningAttempts, executionAttempts: state.executionAttempts, llmCalls: state.llmCalls }));
@@ -484,7 +509,7 @@ export function createLangGraphOrchestrator(deps: {
   const answer = async (state: typeof GraphState.State) => {
     const result = await answerProvider(state);
     console.info(JSON.stringify({ event: 'agent_graph_complete', requestId: state.requestId, route: state.route,
-      terminationReason: state.terminationReason ?? 'completed', planningIterations: state.planningAttempts,
+      terminationReason: ('terminationReason' in result ? result.terminationReason : undefined) ?? state.terminationReason ?? 'completed', planningIterations: state.planningAttempts,
       toolExecutions: state.executionAttempts, llmCalls: 'llmCalls' in result ? result.llmCalls : state.llmCalls, outcome: result.outcome,
       privacy: (() => { const metrics = privacy.snapshotMetrics(); return { maskedValues: metrics.maskedValueCount,
         redactedValues: metrics.redactedValueCount, restoredValues: metrics.restoredValueCount,

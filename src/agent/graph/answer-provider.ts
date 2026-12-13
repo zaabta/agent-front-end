@@ -1,3 +1,4 @@
+import { evaluateLocalMeasure } from '../semantic/local-measure-gate.js';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { z } from 'zod';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
@@ -84,8 +85,7 @@ function toolResultsPrompt(results: ToolEvidenceResult[], privacy: PrivacyGatewa
         : safeResult;
       return {
         evidenceId, toolId: entry.name, kind: entry.kind ?? 'tool', status: entry.execution?.status ?? 'completed',
-        classification: entry.classification, input: privacy.protectEvidence(entry.input, entry.inputSchema, { source: 'registered-tool', classification: entry.classification }),
-        outputSchema: entry.outputSchema, result: typeof identifiedResult === 'string' ? identifiedResult.slice(0, 12000) : identifiedResult,
+        classification: entry.classification, result: typeof identifiedResult === 'string' ? identifiedResult.slice(0, 12000) : identifiedResult,
         capturedAt: entry.capturedAt,
       };
     }).filter(Boolean);
@@ -93,7 +93,7 @@ function toolResultsPrompt(results: ToolEvidenceResult[], privacy: PrivacyGatewa
 }
 
 export function createAnswerProvider(deps: {
-  privacy: Pick<PrivacyGateway, 'protectEvidence' | 'restoreForAnswer' | 'mask' | 'setDestination' | 'allowValues' | 'invoke' | 'setExecutionStage'>;
+  privacy: Pick<PrivacyGateway, 'protectEvidence' | 'restoreForAnswer' | 'authorizeLocalDerivation' | 'protectDerivedMeasure' | 'mask' | 'setDestination' | 'allowValues' | 'invoke' | 'setExecutionStage'>;
   model?: import('./graph-model-types.js').AnswerModel;
   onUsage?: (record: GraphUsage) => Promise<void> | void;
   resolveDocumentClassifications?: (ids: string[], tenantId: string) => Promise<Map<string, string>>;
@@ -118,33 +118,136 @@ export function createAnswerProvider(deps: {
     const classifications = deps.resolveDocumentClassifications && documentIds.length
       ? await deps.resolveDocumentClassifications(documentIds, state.principal.tenantId) : new Map<string, string>();
     const prepared = toolResultsPrompt(state.toolResults, deps.privacy as PrivacyGateway, state.principal, classifications);
+    // Compute only on explicitly authorized aggregate operands, never on
+    // restored references. A pair-specific policy approves their comparability.
+    const local = evaluateLocalMeasure(state, plan, prepared.promptResults.length, deps.privacy);
+    console.info(JSON.stringify({ event: 'agent_local_measure_gate', requestId: state.requestId,
+      status: local.status, ...(local.status === 'skipped' ? { reason: local.reason } : {}) }));
+    if (local.status === 'ok' && prepared.promptResults[0]?.toolId === 'sql_analytics') {
+      const item = prepared.promptResults[0];
+      item.result = { ...item.result, localMeasure: { kind: local.kind, value: local.value } };
+    }
     const executionIncomplete = state.toolResults.some((item) => item.execution &&
       (item.execution.status !== 'completed' || item.execution.evidence.authorization !== 'authorized' ||
         item.execution.evidence.completeness === 'incomplete'));
     const incomplete = executionIncomplete || (!prepared.promptResults.length &&
       (plan.evidenceAssessment?.status === 'partial' || plan.evidenceAssessment?.status === 'insufficient'));
-    const sourceIds = [...new Set(prepared.references.map(({ evidenceId }) => evidenceId))];
-    deps.privacy.allowValues([...sourceIds, ...prepared.promptResults.flatMap((item: any) => [item.evidenceId, item.toolId])]);
-    const protectedResults = JSON.stringify(prepared.promptResults);
-    const referencePattern = /⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g;
+    // Bound the serialized evidence, not individual strings or opaque references.
+    const evidenceBudget = Math.max(1, Math.floor((state.runtime.answer.maxContextChars ?? 16_000) * 0.6));
+    const boundedResults: typeof prepared.promptResults = [];
+    let evidenceOmitted = false;
+    for (const item of prepared.promptResults) {
+      if (JSON.stringify([...boundedResults, item]).length <= evidenceBudget) boundedResults.push(item);
+      else {
+        evidenceOmitted = true;
+        // Keep a bounded prefix of already privacy-protected tabular evidence.
+        // Never fall back to the raw tool payload or invent missing rows.
+        const data = item?.result;
+        if (data && typeof data === 'object' && Array.isArray(data.rows)) {
+          const rows: unknown[] = [];
+          const candidate = {
+            ...item,
+            result: { ...data, rows, contextTruncated: true,
+              contextRowsIncluded: 0, contextRowsOmitted: data.rows.length },
+          };
+          for (const row of data.rows) {
+            rows.push(row);
+            candidate.result.contextRowsIncluded = rows.length;
+            candidate.result.contextRowsOmitted = data.rows.length - rows.length;
+            if (JSON.stringify([...boundedResults, candidate]).length > evidenceBudget) {
+              rows.pop();
+              candidate.result.contextRowsIncluded = rows.length;
+              candidate.result.contextRowsOmitted = data.rows.length - rows.length;
+              break;
+            }
+          }
+          if (rows.length && JSON.stringify([...boundedResults, candidate]).length <= evidenceBudget) {
+            boundedResults.push(candidate);
+          }
+        }
+      }
+    }
+    // Bind individual protected SQL cells to request-local addresses. The model
+    // selects a field, not an interchangeable opaque numeric marker.
+    const cellBindings = new Map<string, string>();
+    // Diagnostics only: compare protected tokens locally, never log their values.
+    const summarizeRows = (data: any) => {
+      const rows: unknown[] = Array.isArray(data?.rows) ? data.rows : [];
+      const columns = new Map<string, Map<string, number>>();
+      let protectedCells = 0, redactedCells = 0, nullCells = 0;
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+        for (const [field, value] of Object.entries(row)) {
+          if (value === null) { nullCells++; continue; }
+          if (typeof value !== 'string' && typeof value !== 'number') continue;
+          if (typeof value === 'string' && /\[REDACTED/.test(value)) { redactedCells++; continue; }
+          if (typeof value === 'string' && /⟦VALUE:|⟪ICN_|\[FR_/.test(value)) protectedCells++;
+          const counts = columns.get(field) ?? new Map<string, number>();
+          const key = JSON.stringify([typeof value, value]);
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+          columns.set(field, counts);
+        }
+      }
+      return { rows: rows.length, protectedCells, redactedCells, nullCells,
+        repeatedTokenGroups: [...columns.values()].reduce((sum, counts) => sum + [...counts.values()].filter(n => n > 1).length, 0),
+        structurePresent: Boolean(data?.resultStructure && typeof data.resultStructure === 'object'),
+        contextTruncated: data?.contextTruncated === true };
+    };
+    const boundResults = boundedResults.map((item) => {
+      if (!item || item.toolId !== 'sql_analytics' || !Array.isArray(item.result?.rows)) return item;
+      const rows = item.result.rows.map((row: unknown, rowIndex: number) => {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+        return Object.fromEntries(Object.entries(row).map(([field, value], columnIndex) => {
+          if (value === null || typeof value === 'object' || typeof value === 'boolean' ||
+              (typeof value === 'string' && /\[REDACTED/.test(value))) return [field, value];
+          if (typeof value !== 'string' && typeof value !== 'number') return [field, value];
+          const id = `ICNCELL_${item.evidenceId}_${rowIndex + 1}_${columnIndex + 1}_END`;
+          cellBindings.set(id, String(value));
+          return [field, id];
+        }));
+      });
+      return { ...item, result: { ...item.result, rows } };
+    });
+    const useBindings = JSON.stringify(boundResults).length <= evidenceBudget;
+    if (!useBindings) cellBindings.clear();
+    deps.privacy.allowValues([...cellBindings.keys()]);
+    const cellPattern = /ICNCELL_[A-Za-z0-9_]+?_END/g;
+    const protectedResults = JSON.stringify(useBindings ? boundResults : boundedResults);
+    console.info(JSON.stringify({ event: 'agent_answer_evidence_diagnostic', requestId: state.requestId,
+      evidenceBudget, evidenceChars: protectedResults.length, evidenceOmitted, useBindings,
+      bindingCount: cellBindings.size,
+      input: state.toolResults.filter(item => item.name === 'sql_analytics').map(item => ({
+        cached: !item.execution, ...summarizeRows(item.result) })),
+      protected: prepared.promptResults.filter(item => item?.toolId === 'sql_analytics').map(item => summarizeRows(item?.result)),
+      included: boundedResults.filter(item => item?.toolId === 'sql_analytics').map(item => summarizeRows(item?.result)) }));
+    const sourceIds = [...new Set(prepared.references.map(({ evidenceId }) => evidenceId))]
+      .filter((id) => boundedResults.some((item: any) => item?.evidenceId === id ||
+        item?.result?.hits?.some((hit: any) => hit.evidenceId === id) ||
+        item?.result?.records?.some((record: any) => record.evidenceId === id)));
+    deps.privacy.allowValues([...sourceIds, ...boundedResults.flatMap((item: any) => [item.evidenceId, item.toolId])]);
+    const referencePattern = /⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]|⟪ICN_(?:MASKED_VALUE|TRUSTED_METADATA)_[^⟫]*⟫/g;
     const allowedReferences = new Set(protectedResults.match(referencePattern) ?? []);
-    const history = JSON.stringify(boundedConversationContext(state.history, 8, 3000));
+    const history = JSON.stringify(boundedConversationContext(
+      state.route === 'workspace' && !clarification ? state.history.filter((turn) => turn.role === 'user') : state.history, 8, 3000));
     const capabilities = state.catalog.map(({ id, description }) => ({ id, description }));
     const prompt = clarification
       ? `Return an empty sourceIds array. Ask one concise clarification question in the latest user's language. Request only missing or invalid information. Use the conversation and current request to avoid repeating supplied values. Do not answer the underlying task or include workspace facts.\nRequest: ${state.message}\nConversation: ${history}\nPlanner clarification: ${plan.reply ?? ''}\nMissing fields: ${JSON.stringify(state.pendingToolCall?.missingFields ?? plan.missingFields ?? [])}`
       : state.route === 'conversation'
-      ? `Return an empty sourceIds array. Answer naturally in the user's language. Use relevant conversation history. For ICN AI capability questions, use only the listed registered capabilities.\nRequest: ${state.message}\nConversation: ${history}\nPreferences: ${JSON.stringify(state.memories)}\nCapabilities: ${JSON.stringify(capabilities)}`
-      : `Answer naturally in the latest user's language using only the authorized tool results. Choose the layout dynamically and include all requested available rows. Protected value markers are available values: copy them verbatim into the answer. An authorized backend restores them after generation. Do not describe masking or restoration, or treat protected markers as missing data. Never invent values or calculate with opaque markers. Explain genuine missing evidence or coverage limits only when relevant. Return sourceIds only for document evidence actually used; do not put internal evidence IDs in the answer. If no authorized results are available, explain that limitation.\nRequest: ${state.message}\nConversation: ${history}\nTool results: ${protectedResults}\nAvailable document source IDs: ${JSON.stringify(sourceIds)}\nSource limitations: ${JSON.stringify(state.sourceLimitations)}`;
+        ? `Return an empty sourceIds array. Answer naturally in the user's language. Use relevant conversation history. For ICN AI capability questions, use only the listed registered capabilities.\nRequest: ${state.message}\nConversation: ${history}\nPreferences: ${JSON.stringify(state.memories)}\nCapabilities: ${JSON.stringify(capabilities)}`
+        : `Answer naturally in the latest user's language using only the authorized tool results. Choose the layout dynamically and include all requested available rows. SQL row cells use request-local ICNCELL addresses. Each address belongs to exactly one row and named field. Copy the address verbatim for that field; never use a different field address as a substitute. Use column names to select the requested measure, period and entity. Do not calculate with cell addresses or infer a unit absent from the evidence. Protected value markers are available values: copy them verbatim into the answer. An authorized backend restores them after generation. Do not describe masking or restoration, or treat protected markers as missing data. Never invent values or calculate with opaque markers. Use SQL-computed differences, percentages, counts and other derived measures directly when present, copying their protected references verbatim. Do not claim a requested calculation is unavailable merely because its already-computed result is protected. A genuine NULL or redacted result is not a numeric zero. If a derived measure is absent, report only that specific limitation while still answering supported parts. Explain genuine missing evidence or coverage limits only when relevant. Return sourceIds only for document evidence actually used; do not put internal evidence IDs in the answer. If no authorized results are available, explain that limitation. Return answerStatus answered only if the request is fulfilled, partial if only part is fulfilled, or unavailable if it cannot be answered. Never imply omitted evidence was examined.\nRequest: ${state.message}\nResolved intent (context only, not evidence): ${plan.resolvedRequest ?? state.message}\nConversation: ${history}\nTool results: ${protectedResults}\nAvailable document source IDs: ${JSON.stringify(sourceIds)}\nSource limitations: ${JSON.stringify([...state.sourceLimitations, ...(evidenceOmitted ? ['Some authorized results exceed the answer context budget; only included rows are available for analysis. Context-truncated results are not complete datasets.'] : [])])}`;
     const answerSchema = z.object({
       answer: z.string().min(1),
-      sourceIds: z.array(z.string())
+      sourceIds: z.array(z.string()),
+      answerStatus: z.enum(['answered', 'partial', 'unavailable']).optional()
     });
     const schema = answerSchema.superRefine((output, ctx) => {
       if (output.sourceIds.some((id) => !sourceIds.includes(id)) ||
-          ((clarification || state.route === 'conversation') && output.sourceIds.length))
+        ((clarification || state.route === 'conversation') && output.sourceIds.length))
         ctx.addIssue({ code: 'custom', path: ['sourceIds'], message: 'Use only available document source IDs.' });
+      if ((output.answer.match(cellPattern) ?? []).some((id) => !cellBindings.has(id)))
+        ctx.addIssue({ code: 'custom', path: ['answer', 'unknownCellBinding'], message: 'Use only supplied SQL cell addresses.' });
       if (state.route === 'workspace' && !clarification &&
-          (output.answer.match(referencePattern) ?? []).some((reference) => !allowedReferences.has(reference)))
+        (output.answer.match(referencePattern) ?? []).some((reference) => !allowedReferences.has(reference)))
         ctx.addIssue({ code: 'custom', path: ['answer', 'unauthorizedProtectedReference'], message: 'Use only protected references from the authorized results.' });
     });
     const model = (deps.model ?? createLangGraphModel(state.runtime.answer)).withStructuredOutput(answerSchema, {
@@ -161,13 +264,25 @@ export function createAnswerProvider(deps: {
       requestId: state.requestId, role: 'ANSWER', usage: normalizeUsage((result.raw as any)?.raw?.usage_metadata),
       latencyMs: performance.now() - startedAt, status: 'success'
     });
-    const answer = deps.privacy.restoreForAnswer(result.parsed.answer);
+    // Resolve only addresses from the bounded, privacy-protected evidence.
+    const boundAnswer = result.parsed.answer.replace(cellPattern, (id) => cellBindings.get(id) ?? id);
+    const answer = deps.privacy.restoreForAnswer(boundAnswer);
+    console.info(JSON.stringify({ event: 'agent_answer_binding_diagnostic', requestId: state.requestId,
+      answerStatus: result.parsed.answerStatus ?? 'not_reported',
+      cellReferencesUsed: (result.parsed.answer.match(cellPattern) ?? []).length,
+      protectedReferencesUsed: (boundAnswer.match(referencePattern) ?? []).length,
+      evidenceStatus: plan.evidenceAssessment?.status ?? 'not_assessed' }));
+    // Never publish internal protocol markers, even if the provider invents one.
+    if (/⟪ICN_(?:MASKED_VALUE|TRUSTED_METADATA)_|⟦VALUE:|\[FR_|ICNCELL_/.test(answer))
+      throw new Error('ANSWER_UNRESOLVED_PROTECTED_REFERENCE');
     const selectedIds = [...new Set(result.parsed.sourceIds)];
     const sources = [...new Map(prepared.references.filter(({ evidenceId }) => selectedIds.includes(evidenceId))
       .map(({ source }) => [source.citationId, source])).values()];
     // Preserve the existing API/persistence contract for actual document citations only.
-    const evidenceReferences = sources.length ? [{ claimIndex: 0, evidenceIds: selectedIds,
-      citationIds: sources.map(({ citationId }) => citationId), sources }] : [];
+    const evidenceReferences = sources.length ? [{
+      claimIndex: 0, evidenceIds: selectedIds,
+      citationIds: sources.map(({ citationId }) => citationId), sources
+    }] : [];
     if (clarification) await state.progress?.('clarification_required', { question: answer, missingFields: state.pendingToolCall?.missingFields ?? plan.missingFields ?? [] });
     await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
     if (clarification) return {
@@ -178,9 +293,9 @@ export function createAnswerProvider(deps: {
     return {
       answer, evidenceReferences, sources, persistenceSources: prepared.sources,
       citationValidation: sources.length ? 'valid' as const : 'no-evidence' as const,
-      verificationStatus: state.route === 'workspace' && prepared.promptResults.length ? 'unverified' as const : 'not_required' as const,
-      outcome: (state.route === 'conversation' || prepared.promptResults.length > 0) && !incomplete ? 'success' as const : 'empty' as const,
-      ...(incomplete ? { terminationReason: 'evidence_incomplete' } : {}), llmCalls: state.llmCalls + result.attempts
+      verificationStatus: state.route === 'workspace' && boundedResults.length ? 'unverified' as const : 'not_required' as const,
+      outcome: (state.route === 'conversation' || (boundedResults.length > 0 && result.parsed.answerStatus === 'answered')) && !incomplete && !evidenceOmitted ? 'success' as const : 'empty' as const,
+      ...(incomplete || evidenceOmitted ? { terminationReason: 'evidence_incomplete' } : {}), llmCalls: state.llmCalls + result.attempts
     };
   };
 }

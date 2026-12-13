@@ -46,6 +46,8 @@ export const builtinToolSchemas = {
 
 export type ToolCatalogEntry = { id: string; description: string; input: unknown; output?: unknown; version?: number; readOnly?: boolean; source?: string };
 export type CachedToolEvidence = {
+  execution?: ToolEvidenceResult['execution'];
+  scope?: ToolEvidenceResult['scope'];
   toolId: string;
   version: number;
   input: unknown;

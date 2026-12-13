@@ -1,0 +1,13 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluateLocalMeasure } from '../src/agent/semantic/local-measure-gate.js';
+const principal = { tenantId: 'tenant', userId: 'user' };
+const plan = { operation: 'respond', localMeasure: { evidenceId: 'T1', kind: 'difference' as const, from: 'a', to: 'b', rowIndex: 0 }, evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'] } };
+const fixture = () => ({ route: 'workspace', principal, toolResults: [{ name: 'sql_analytics', scope: { ...principal }, execution: { status: 'completed', evidence: { authorization: 'authorized', completeness: 'complete' } }, result: { resultScope: 'all_matching', limitReached: false, rowCount: 1, rows: [{ a: '100', b: '125' }], columns: ['a','b'].map(name => ({ name, type: 'number', classification: 'AGGREGATE' })) } }] });
+const policy = { authorizeLocalDerivation: () => true, protectDerivedMeasure: (n: number) => { assert.equal(n, 25); return 'protected'; } };
+test('authorized raw operands produce only protected output', () => assert.deepEqual(evaluateLocalMeasure(fixture(), plan, 1, policy), { status: 'ok', kind: 'difference', value: 'protected' }));
+test('missing planner selection is diagnosed', () => assert.deepEqual(evaluateLocalMeasure(fixture(), { ...plan, localMeasure: undefined }, 1, policy), { status: 'skipped', reason: 'not_selected' }));
+test('cached evidence without execution is rejected', () => { const s = fixture(); const { execution, ...cached } = s.toolResults[0]; assert.deepEqual(evaluateLocalMeasure({ ...s, toolResults: [cached] }, plan, 1, policy), { status: 'skipped', reason: 'missing_execution' }); });
+test('policy denial never protects a computed result', () => assert.deepEqual(evaluateLocalMeasure(fixture(), plan, 1, { authorizeLocalDerivation: () => false, protectDerivedMeasure: () => { throw Error('unexpected'); } }), { status: 'skipped', reason: 'policy_denied' }));
+test('cross tenant and incomplete evidence fail closed', () => { const s = fixture(); s.toolResults[0].scope.tenantId = 'other'; assert.deepEqual(evaluateLocalMeasure(s, plan, 1, policy), { status: 'skipped', reason: 'scope' }); const t = fixture(); t.toolResults[0].result.limitReached = true; assert.deepEqual(evaluateLocalMeasure(t, plan, 1, policy), { status: 'skipped', reason: 'coverage' }); });
+test('output denial does not expose raw result', () => assert.deepEqual(evaluateLocalMeasure(fixture(), plan, 1, { ...policy, protectDerivedMeasure: () => undefined }), { status: 'skipped', reason: 'output_denied' }));
