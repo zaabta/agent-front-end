@@ -9,10 +9,11 @@ import { ConversationContextService } from './conversation/conversation-context.
 import { UserMemoryService } from './conversation/user-memory.service.js';
 import { CustomToolsController } from './custom-tools.controller.js';
 import { AtomicSqlAnalyticsService } from './semantic/atomic-sql-analytics.service.js';
+import { EvaluationService } from './evaluation/evaluation.service.js';
 @Module({
   imports: [DocumentsModule, TypegraphModule],
   controllers: [AgentController, CustomToolsController, EvaluationController],
-  providers: [AgentService, BackendTools, ConversationContextService, UserMemoryService, AtomicSqlAnalyticsService],
+  providers: [AgentService, BackendTools, ConversationContextService, UserMemoryService, AtomicSqlAnalyticsService, EvaluationService],
   exports: [BackendTools],
 })
 export class AgentModule {}

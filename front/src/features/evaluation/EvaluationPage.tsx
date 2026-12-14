@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, RefreshCw } from "lucide-react";
+import { Activity, ChevronDown, ChevronRight, CircleAlert, Clock3, Folder, Gauge, ListChecks, Play, RefreshCw } from "lucide-react";
 import { z } from "zod";
 import { http } from "../../lib/api/client";
+import { normalizeApiError } from "../../lib/api/errors";
 import { useAuth } from "../../lib/auth/AuthProvider";
 import { AgentAnswer } from "../agent/AgentAnswer";
 import "./evaluation.css";
@@ -100,6 +101,8 @@ const diagnosticSchema = z.object({
 const runSchema = z.object({
   id: z.string(),
   caseId: z.string(),
+  batchId: z.string().nullable().optional(),
+  attemptNumber: z.number().nullable().optional(),
   snapshot,
   verdict: verdictSchema,
   notes: z.string(),
@@ -108,6 +111,7 @@ const runSchema = z.object({
     diagnostics: z.array(diagnosticSchema).max(100).optional(),
     answer: z.string().optional(),
     outcome: z.string().optional(),
+    executionStatus: z.enum(["completed", "failed"]).optional(),
     error: z.string().optional(),
     timing: z.record(z.string(), z.number().nullable()).optional(),
     toolsCalled: z.array(z.string()).optional(),
@@ -121,6 +125,18 @@ const runSchema = z.object({
 });
 type Run = z.infer<typeof runSchema>;
 type Diagnostic = z.infer<typeof diagnosticSchema>;
+const batchStatus = z.enum(["PENDING", "RUNNING", "COMPLETED", "CANCELLED", "FAILED"]);
+const batchSchema = z.object({
+  id: z.string(), status: batchStatus, caseIds: z.array(z.string()), suite: z.string().nullable(), repeatCount: z.number(),
+  totalExecutions: z.number(), completedExecutions: z.number(), successfulExecutions: z.number(), failedExecutions: z.number(),
+  remainingExecutions: z.number().optional(), currentCaseId: z.string().nullable(), currentAttempt: z.number().nullable(),
+  createdAt: z.string(), finishedAt: z.string().nullable().optional(), failureCode: z.string().nullable().optional(),
+});
+const batchDetailSchema = batchSchema.extend({
+  summary: z.object({ executionSuccessRate: z.number().nullable(), reviewedAnswerAccuracy: z.number().nullable(), reviewedRuns: z.number(),
+    averageLatencyMs: z.number().nullable(), rendererUsage: z.record(z.string(), z.number()), knownTotalTokens: z.number().nullable(),
+    knownTokenRecords: z.number(), unknownTokenRecords: z.number(), unknownUsageRuns: z.number() }),
+});
 const empty = {
   title: "",
   suite: "General",
@@ -129,6 +145,18 @@ const empty = {
   capability: "sql" as "sql" | "rag",
 };
 const filters = ["all", ...verdictSchema.options] as const;
+const batchFilters = ["all", ...batchStatus.options] as const;
+const repeats = [1, 3, 5, 10] as const;
+
+function batchStartMessage(error: unknown) {
+  const apiError = normalizeApiError(error);
+  if (apiError.code === "EVALUATION_BATCH_ALREADY_ACTIVE") return "A batch is already running. Stop it or wait for it to finish before starting another.";
+  if (apiError.code === "INVALID_EVALUATION_BATCH_CASES") return "The selected cases are unavailable or exceed the 100-case batch limit. Refresh the list and try again.";
+  if (apiError.code === "INVALID_EVALUATION_BATCH") return "Check the repeat count and selected cases, then try again.";
+  if (!apiError.status) return "Could not reach the evaluation service. Check your connection and try again.";
+  if (apiError.status === 403) return "You do not have permission to start evaluation batches.";
+  return "The batch could not be started. Please try again.";
+}
 
 export function EvaluationPage() {
   const auth = useAuth();
@@ -137,6 +165,13 @@ export function EvaluationPage() {
   const [draft, setDraft] = useState(empty);
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState<(typeof filters)[number]>("all");
+  const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
+  const [repeatCount, setRepeatCount] = useState<(typeof repeats)[number]>(1);
+  const [suite, setSuite] = useState("");
+  const [batchMode, setBatchMode] = useState<"all" | "selected" | "suite">("all");
+  const [batchStatusFilter, setBatchStatusFilter] = useState<(typeof batchFilters)[number]>("all");
+  const [expandedBatch, setExpandedBatch] = useState("");
+  const [batchSelectedRun, setBatchSelectedRun] = useState<Run>();
   const cases = useQuery({
     queryKey: [...scope, "cases"],
     queryFn: async ({ signal }) => z.array(caseSchema).parse((await http.get("/api/evaluation/cases", { signal })).data),
@@ -145,6 +180,20 @@ export function EvaluationPage() {
   const runs = useQuery({
     queryKey: [...scope, "runs"],
     queryFn: async ({ signal }) => z.array(runSchema).parse((await http.get("/api/evaluation/runs", { signal })).data),
+    retry: false,
+  });
+  const batches = useQuery({
+    queryKey: [...scope, "batches", batchStatusFilter],
+    queryFn: async ({ signal }) => z.array(batchSchema).parse((await http.get("/api/evaluation/batches", {
+      params: batchStatusFilter === "all" ? undefined : { status: batchStatusFilter }, signal,
+    })).data),
+    retry: false,
+  });
+  const activeBatches = useQuery({
+    queryKey: [...scope, "batches-active"],
+    queryFn: async ({ signal }) => z.array(batchSchema).parse((await http.get("/api/evaluation/batches", { signal })).data)
+      .filter((batch) => batch.status === "RUNNING" || batch.status === "PENDING"),
+    refetchInterval: (query) => query.state.data?.length ? 1500 : false,
     retry: false,
   });
   const create = useMutation({
@@ -161,10 +210,24 @@ export function EvaluationPage() {
       { timeout: 240000 },
     )).data),
     onSuccess: async (run) => {
+      setBatchSelectedRun(undefined);
       setSelected(run.id);
       setFilter("all");
       await qc.invalidateQueries({ queryKey: [...scope, "runs"] });
     },
+  });
+  const startBatch = useMutation({
+    mutationFn: async (body: { selection: "all" } | { selection: "selected"; caseIds: string[] } | { selection: "suite"; suite: string }) =>
+      batchSchema.parse((await http.post("/api/evaluation/batches", { ...body, repeatCount })).data),
+    onSuccess: async (batch) => {
+      setExpandedBatch(batch.id);
+      setBatchStatusFilter("all");
+      await Promise.all([qc.invalidateQueries({ queryKey: [...scope, "batches"] }), qc.invalidateQueries({ queryKey: [...scope, "batches-active"] })]);
+    },
+  });
+  const stopBatch = useMutation({
+    mutationFn: (id: string) => http.post(`/api/evaluation/batches/${encodeURIComponent(id)}/cancel`),
+    onSuccess: () => Promise.all([qc.invalidateQueries({ queryKey: [...scope, "batches"] }), qc.invalidateQueries({ queryKey: [...scope, "batches-active"] })]),
   });
   const rows = runs.data ?? [];
   const reviewed = rows.filter((run) => run.verdict !== "pending");
@@ -175,7 +238,23 @@ export function EvaluationPage() {
   const averageLatency = timings.length
     ? `${(timings.reduce((total, value) => total + value, 0) / timings.length / 1000).toFixed(1)} s`
     : "—";
-  const active = rows.find((run) => run.id === selected);
+  const active = batchSelectedRun ?? rows.find((run) => run.id === selected);
+  const activeBatch = activeBatches.data?.[0];
+  const selectedCount = selectedCaseIds.length;
+  const visibleCases = cases.data ?? [];
+  const suites = [...new Set(visibleCases.map((item) => item.suite))].sort();
+  const caseTitles = new Map(visibleCases.map((item) => [item.id, item.title]));
+  const plannedCases = batchMode === "selected" ? selectedCount
+    : batchMode === "suite" ? visibleCases.filter((item) => item.suite === suite).length
+      : visibleCases.length;
+  const executionCount = plannedCases * repeatCount;
+  const runAll = () => startBatch.mutate({ selection: "all" });
+  const runSelected = () => selectedCaseIds.length && startBatch.mutate({ selection: "selected", caseIds: selectedCaseIds });
+  const runSuite = () => suite && startBatch.mutate({ selection: "suite", suite });
+  useEffect(() => {
+    if (activeBatches.data) void qc.invalidateQueries({ queryKey: [...scope, "batches"] });
+  }, [activeBatches.data?.[0]?.id, activeBatches.data?.[0]?.status, activeBatches.data?.[0]?.completedExecutions,
+    auth.session?.identity.tenantId, auth.session?.identity.userId, qc]);
   const metrics = [
     { label: "Recent runs", value: rows.length },
     { label: "Reviewed", value: reviewed.length },
@@ -193,7 +272,7 @@ export function EvaluationPage() {
         </div>
         <button
           className="button secondary"
-          onClick={() => { void cases.refetch(); void runs.refetch(); }}
+          onClick={() => { void cases.refetch(); void runs.refetch(); void batches.refetch(); void activeBatches.refetch(); }}
           aria-label="Refresh evaluation data"
         >
           <RefreshCw size={15} /> Refresh
@@ -212,6 +291,20 @@ export function EvaluationPage() {
         Metrics cover the latest 100 runs. Partial reviews are not counted as correct;
         execution success does not measure answer accuracy.
       </p>
+
+      {activeBatch && (
+        <section className="panel evaluation-batch-progress" aria-live="polite">
+          <div className="evaluation-batch-progress-top">
+            <div><span className="eyebrow">ACTIVE BATCH</span><strong>{activeBatch.status}</strong></div>
+            <button className="button secondary" disabled={stopBatch.isPending || activeBatch.status === "PENDING" && stopBatch.isPending}
+              onClick={() => stopBatch.mutate(activeBatch.id)}>{activeBatch.status === "PENDING" ? "Cancel Batch" : "Stop Batch"}</button>
+          </div>
+          <progress max={activeBatch.totalExecutions} value={activeBatch.completedExecutions} />
+          <p>{activeBatch.completedExecutions} / {activeBatch.totalExecutions} executions · {activeBatch.remainingExecutions ?? activeBatch.totalExecutions - activeBatch.completedExecutions} remaining</p>
+          <p>Current test: {activeBatch.currentCaseId ? caseTitles.get(activeBatch.currentCaseId) ?? "Loading test case" : "Preparing next test"}
+            {activeBatch.currentAttempt ? ` · attempt ${activeBatch.currentAttempt} of ${activeBatch.repeatCount}` : ""}</p>
+        </section>
+      )}
 
       <section className="panel evaluation-section">
         <div className="panel-heading">
@@ -264,14 +357,44 @@ export function EvaluationPage() {
           </div>
           <span className="evaluation-count">{cases.data?.length ?? 0}</span>
         </div>
+        <div className="evaluation-batch-controls">
+          <div className="evaluation-batch-main-row">
+            <div className="evaluation-batch-options">
+              <label className="evaluation-filter"><span><Clock3 size={13} /> Repeat each case</span><select value={repeatCount} onChange={(event) => setRepeatCount(Number(event.target.value) as (typeof repeats)[number])}>
+                {repeats.map((count) => <option key={count} value={count}>{count} {count === 1 ? "time" : "times"}</option>)}
+              </select></label>
+              <label className="evaluation-filter"><span><Folder size={13} /> Suite</span><select value={suite} onChange={(event) => { setSuite(event.target.value); setBatchMode("suite"); }}>
+                <option value="">Choose suite</option>{suites.map((name) => <option key={name}>{name}</option>)}
+              </select></label>
+              <div className="evaluation-batch-count"><span><Gauge size={13} /> Planned executions</span><strong>{executionCount}</strong></div>
+            </div>
+            <div className="evaluation-batch-action-group">
+            <div className="evaluation-batch-actions">
+              <button className={`button ${batchMode === "all" ? "primary" : "secondary"}`} onClick={() => { setBatchMode("all"); runAll(); }} disabled={startBatch.isPending || Boolean(activeBatch) || !visibleCases.length}>
+                <Play size={15} /><span><strong>Run All</strong></span>
+              </button>
+              <button className={`button ${batchMode === "selected" ? "primary" : "secondary"}`} onClick={() => { setBatchMode("selected"); runSelected(); }} disabled={startBatch.isPending || Boolean(activeBatch) || !selectedCount}>
+                <ListChecks size={16} /><span><strong>Run Selected ({selectedCount})</strong></span>
+              </button>
+              <button className={`button ${batchMode === "suite" ? "primary" : "secondary"}`} onClick={() => { setBatchMode("suite"); runSuite(); }} disabled={startBatch.isPending || Boolean(activeBatch) || !suite || !visibleCases.some((item) => item.suite === suite)}>
+                <Folder size={16} /><span><strong>Run Suite</strong></span>
+              </button>
+            </div>
+            </div>
+          </div>
+          {startBatch.isError && <div className="evaluation-batch-start-error" role="alert"><CircleAlert size={15} aria-hidden="true" /><span>{batchStartMessage(startBatch.error)}</span></div>}
+        </div>
         {cases.isPending ? <p className="evaluation-state">Loading test cases…</p> : cases.isError ? (
           <p className="evaluation-state" role="alert">Test cases unavailable.</p>
         ) : cases.data.length ? (
           <div className="evaluation-scroll">
             <table>
-              <thead><tr><th>Title</th><th>Suite</th><th>Capability</th><th>Action</th></tr></thead>
+              <thead><tr><th><input aria-label="Select all cases" type="checkbox" checked={visibleCases.length > 0 && selectedCaseIds.length === visibleCases.length}
+                onChange={(event) => { setSelectedCaseIds(event.target.checked ? visibleCases.map((item) => item.id) : []); setBatchMode("selected"); }} /></th><th>Title</th><th>Suite</th><th>Capability</th><th>Action</th></tr></thead>
               <tbody>{cases.data.map((testCase) => (
                 <tr key={testCase.id}>
+                  <td><input type="checkbox" aria-label={`Select ${testCase.title}`} checked={selectedCaseIds.includes(testCase.id)} onChange={(event) => { setSelectedCaseIds(event.target.checked
+                    ? [...selectedCaseIds, testCase.id] : selectedCaseIds.filter((id) => id !== testCase.id)); setBatchMode("selected"); }} /></td>
                   <td className="evaluation-primary-cell">{testCase.title}</td>
                   <td>{testCase.suite}</td>
                   <td><span className="evaluation-capability">{testCase.capability === "sql" ? "SQL Analytics" : "RAG"}</span></td>
@@ -286,6 +409,20 @@ export function EvaluationPage() {
           </div>
         ) : <p className="evaluation-state">No test cases yet. Create one above to get started.</p>}
         {execute.isError && <p className="evaluation-error" role="alert">Run request failed. Refresh history before retrying.</p>}
+      </section>
+
+      <section className="panel evaluation-section">
+        <div className="panel-heading evaluation-history-heading">
+          <div><h3>Batch history</h3><p>Track background runs, repetitions and reviewed results.</p></div>
+          <label className="evaluation-filter"><span>Batch status</span><select value={batchStatusFilter} onChange={(event) => setBatchStatusFilter(event.target.value as (typeof batchFilters)[number])}>
+            {batchFilters.map((value) => <option key={value} value={value}>{value === "all" ? "All statuses" : value.toLowerCase()}</option>)}
+          </select></label>
+        </div>
+        {batches.isPending ? <p className="evaluation-state">Loading batches…</p> : batches.isError ? <p className="evaluation-state" role="alert">Batch history unavailable.</p>
+          : batches.data?.length ? <div className="evaluation-batch-list">{batches.data.map((batch) => <BatchCard key={batch.id} batch={batch}
+            expanded={expandedBatch === batch.id} onToggle={() => setExpandedBatch(expandedBatch === batch.id ? "" : batch.id)}
+            caseTitles={caseTitles} onReview={(run) => { setBatchSelectedRun(run); setSelected(run.id); }} />)}</div>
+            : <p className="evaluation-state">No batches recorded yet.</p>}
       </section>
 
       <section className="panel evaluation-section">
@@ -314,7 +451,7 @@ export function EvaluationPage() {
                   <td><span className={`evaluation-verdict is-${run.verdict}`}>{run.verdict}</span></td>
                   <td>{run.result.timing?.totalMs ?? "—"}{run.result.timing?.totalMs == null ? "" : " ms"}</td>
                   <td>{new Date(run.createdAt).toLocaleString()}</td>
-                  <td><button className="button secondary" onClick={() => setSelected(run.id)}>Review</button></td>
+                  <td><button className="button secondary" onClick={() => { setBatchSelectedRun(undefined); setSelected(run.id); }}>Review</button></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -323,8 +460,73 @@ export function EvaluationPage() {
         )}
       </section>
 
-      {active && <Review key={active.id} run={active} onSaved={() => qc.invalidateQueries({ queryKey: [...scope, "runs"] })} />}
+      {active && <Review key={active.id} run={active} onSaved={async () => {
+        await Promise.all([qc.invalidateQueries({ queryKey: [...scope, "runs"] }), qc.invalidateQueries({ queryKey: [...scope, "batches"] }),
+          ...(batchSelectedRun?.batchId ? [qc.invalidateQueries({ queryKey: ["evaluation", "batch", batchSelectedRun.batchId] })] : [])]);
+      }} />}
     </main>
+  );
+}
+
+function BatchCard({ batch, expanded, onToggle, caseTitles, onReview }: {
+  batch: z.infer<typeof batchSchema>; expanded: boolean; onToggle: () => void;
+  caseTitles: Map<string, string>; onReview: (run: Run) => void;
+}) {
+  const [page, setPage] = useState(0);
+  const detail = useQuery({
+    queryKey: ["evaluation", "batch", batch.id, batch.status],
+    queryFn: async ({ signal }) => batchDetailSchema.parse((await http.get(`/api/evaluation/batches/${encodeURIComponent(batch.id)}`, { signal })).data),
+    enabled: expanded,
+    retry: false,
+  });
+  const batchRuns = useQuery({
+    queryKey: ["evaluation", "batch-runs", batch.id, page],
+    queryFn: async ({ signal }) => {
+      const response = (await http.get(`/api/evaluation/batches/${encodeURIComponent(batch.id)}/runs`, { params: { offset: page * 50, limit: 50 }, signal })).data;
+      return z.object({ runs: z.array(runSchema), total: z.number(), offset: z.number(), limit: z.number() }).parse(response);
+    },
+    enabled: expanded,
+    refetchInterval: expanded && (batch.status === "RUNNING" || batch.status === "PENDING") ? 1500 : false,
+    retry: false,
+  });
+  const summary = detail.data?.summary;
+  return (
+    <article className="evaluation-batch-card">
+      <button className="evaluation-batch-toggle" onClick={onToggle} aria-expanded={expanded}>
+        {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+        <span className={`evaluation-verdict is-${batch.status.toLowerCase()}`}>{batch.status.toLowerCase()}</span>
+        <strong>{batch.suite ? `Suite: ${batch.suite}` : `${batch.caseIds.length} test cases`}</strong>
+        <span>{batch.repeatCount}× · {batch.totalExecutions} executions</span>
+        <span>{batch.completedExecutions}/{batch.totalExecutions}</span>
+        <time>{new Date(batch.createdAt).toLocaleString()}</time>
+      </button>
+      {expanded && <div className="evaluation-batch-detail">
+        <progress max={batch.totalExecutions} value={batch.completedExecutions} />
+        {batch.failureCode && <p className="evaluation-error" role="alert">Batch stopped: {batch.failureCode}</p>}
+        <div className="evaluation-batch-stats">
+          <span>Execution success <strong>{summary?.executionSuccessRate == null ? "—" : `${(summary.executionSuccessRate * 100).toFixed(1)}%`}</strong></span>
+          <span>Reviewed accuracy <strong>{summary?.reviewedAnswerAccuracy == null ? "—" : `${(summary.reviewedAnswerAccuracy * 100).toFixed(1)}%`}</strong> ({summary?.reviewedRuns ?? 0} reviewed)</span>
+          <span>Average latency <strong>{summary?.averageLatencyMs == null ? "—" : `${Math.round(summary.averageLatencyMs)} ms`}</strong></span>
+          <span>Renderer use <strong>{summary ? Object.entries(summary.rendererUsage).map(([mode, count]) => `${mode.replaceAll("_", " ")}: ${count}`).join(" · ") || "—" : "—"}</strong></span>
+          <span>Tokens <strong>{summary?.knownTotalTokens == null ? "Unknown" : summary.knownTotalTokens.toLocaleString()}</strong> · {summary?.unknownTokenRecords ?? 0} unknown records / {summary?.unknownUsageRuns ?? 0} runs without usage</span>
+        </div>
+        {detail.isError || batchRuns.isError ? <p className="evaluation-error" role="alert">Batch results unavailable.</p>
+          : batchRuns.data?.runs.length ? <>
+            <div className="evaluation-scroll"><table><thead><tr><th>Test</th><th>Attempt</th><th>Execution</th><th>Review</th><th>Latency</th><th></th></tr></thead>
+              <tbody>{batchRuns.data.runs.map((run) => <tr key={run.id}>
+                <td className="evaluation-primary-cell">{run.snapshot.title || caseTitles.get(run.caseId) || "Test case"}</td>
+                <td>{run.attemptNumber ?? "—"}</td><td>{run.result.executionStatus ?? run.result.outcome ?? "Unknown"}</td>
+                <td><span className={`evaluation-verdict is-${run.verdict}`}>{run.verdict}</span></td>
+                <td>{run.result.timing?.totalMs == null ? "—" : `${run.result.timing.totalMs} ms`}</td>
+                <td><button className="button secondary" onClick={() => onReview(run)}>Review</button></td>
+              </tr>)}</tbody></table></div>
+            <div className="evaluation-batch-pagination"><span>{batchRuns.data.total} runs</span>
+              <button className="button secondary" disabled={page === 0} onClick={() => setPage((value) => Math.max(0, value - 1))}>Previous</button>
+              <button className="button secondary" disabled={(page + 1) * 50 >= batchRuns.data.total} onClick={() => setPage((value) => value + 1)}>Next</button>
+            </div>
+          </> : <p className="evaluation-state">No completed runs yet.</p>}
+      </div>}
+    </article>
   );
 }
 

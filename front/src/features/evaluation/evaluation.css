@@ -64,6 +64,325 @@
   line-height: 1.5;
 }
 
+.evaluation-batch-progress,
+.evaluation-batch-card {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.evaluation-batch-progress {
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px;
+}
+
+.evaluation-batch-progress-top,
+.evaluation-batch-toggle,
+.evaluation-batch-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.evaluation-batch-progress-top > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.evaluation-batch-progress-top strong {
+  font-size: 12px;
+  text-transform: capitalize;
+}
+
+.evaluation-batch-progress p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.evaluation-batch-progress progress,
+.evaluation-batch-detail > progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  appearance: none;
+  background: color-mix(in srgb, var(--success) 13%, var(--background));
+  accent-color: var(--success);
+}
+
+.evaluation-batch-progress progress::-webkit-progress-bar,
+.evaluation-batch-detail > progress::-webkit-progress-bar {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--success) 13%, var(--background));
+}
+
+.evaluation-batch-progress progress::-webkit-progress-value,
+.evaluation-batch-detail > progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--success), color-mix(in srgb, var(--success) 72%, white));
+  transition: width 0.25s ease;
+}
+
+.evaluation-batch-progress progress::-moz-progress-bar,
+.evaluation-batch-detail > progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--success);
+}
+
+.evaluation-page .evaluation-filter select {
+  min-height: 40px;
+  padding-right: 34px;
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 13px center, right 8px center;
+  background-repeat: no-repeat;
+  background-size: 6px 6px, 6px 6px;
+  cursor: pointer;
+}
+
+.evaluation-page .evaluation-filter select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.evaluation-page .evaluation-filter select:focus-visible {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 16%, transparent);
+  outline: none;
+}
+
+.evaluation-page .evaluation-filter option {
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+.evaluation-batch-controls {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  margin-bottom: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--background) 72%, var(--surface));
+}
+
+.evaluation-batch-main-row {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.evaluation-batch-options {
+  display: contents;
+}
+
+.evaluation-batch-action-group {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.evaluation-batch-actions {
+  display: flex;
+  flex-flow: row nowrap;
+  gap: 8px;
+}
+
+.evaluation-batch-options .evaluation-filter {
+  display: flex;
+  flex: 1 0 180px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 180px;
+  width: auto;
+}
+
+.evaluation-batch-options .evaluation-filter > span,
+.evaluation-batch-count > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.evaluation-batch-options .evaluation-filter select {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.evaluation-batch-options .evaluation-filter > span svg,
+.evaluation-batch-count > span svg {
+  color: var(--primary);
+}
+
+.evaluation-batch-count {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: max-content;
+  min-height: 40px;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--primary) 5%, var(--surface));
+}
+
+.evaluation-batch-count strong {
+  color: var(--foreground);
+  font-family: Manrope, sans-serif;
+  font-size: 17px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.evaluation-batch-actions .button {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.evaluation-batch-actions .button > svg {
+  flex: none;
+}
+
+.evaluation-batch-actions .button > span {
+  display: inline-flex;
+  min-width: 0;
+}
+
+.evaluation-batch-actions .button strong {
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.evaluation-batch-start-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  max-width: 100%;
+  color: var(--danger, #b54735);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.evaluation-batch-start-error svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.evaluation-batch-list {
+  display: grid;
+  gap: 10px;
+}
+
+.evaluation-batch-card {
+  overflow: hidden;
+}
+
+.evaluation-batch-toggle {
+  width: 100%;
+  min-height: 54px;
+  justify-content: flex-start;
+  padding: 10px 13px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  font-size: 11px;
+}
+
+.evaluation-batch-toggle > strong {
+  overflow: hidden;
+  max-width: 260px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evaluation-batch-toggle time {
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.evaluation-batch-toggle:hover {
+  background: color-mix(in srgb, var(--primary) 4%, var(--surface));
+}
+
+.evaluation-batch-detail {
+  display: grid;
+  gap: 13px;
+  padding: 0 13px 13px;
+}
+
+.evaluation-batch-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.evaluation-batch-stats > span {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.evaluation-batch-stats strong {
+  color: var(--foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.evaluation-batch-pagination {
+  justify-content: flex-end;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.evaluation-verdict.is-running {
+  border-color: color-mix(in srgb, var(--primary) 30%, var(--border));
+  color: var(--primary);
+}
+
+.evaluation-verdict.is-completed {
+  border-color: color-mix(in srgb, #24835e 25%, var(--border));
+  color: #24835e;
+}
+
+.evaluation-verdict.is-cancelled,
+.evaluation-verdict.is-failed {
+  border-color: color-mix(in srgb, #b54735 25%, var(--border));
+  color: #a33e30;
+}
+
 .evaluation-section {
   min-width: 0;
   padding: 20px;
@@ -470,6 +789,15 @@
     align-items: flex-start;
   }
 
+  .evaluation-batch-toggle {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .evaluation-batch-toggle time {
+    margin-left: 0;
+  }
+
   .evaluation-page > .page-intro {
     flex-direction: column;
   }
@@ -480,6 +808,11 @@
 
   .evaluation-section {
     padding: 15px;
+  }
+
+  .evaluation-batch-options .evaluation-filter > span,
+  .evaluation-batch-count > span {
+    font-size: 9px;
   }
 
   .evaluation-form,

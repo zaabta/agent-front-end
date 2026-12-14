@@ -672,11 +672,53 @@ model AgentEvaluationRun {
   tenantId String @map("tenant_id")
   userId String @map("user_id")
   caseId String @map("case_id") @db.Uuid
+  batchId String? @map("batch_id") @db.Uuid
+  attemptNumber Int? @map("attempt_number")
   snapshot Json
   result Json
   verdict String @default("pending")
   notes String @default("") @db.Text
   createdAt DateTime @default(now()) @map("created_at")
+  batch AgentEvaluationBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
   @@index([tenantId, userId, createdAt])
+  @@index([batchId, createdAt])
+  @@unique([batchId, caseId, attemptNumber])
   @@map("agent_evaluation_runs")
+}
+
+enum AgentEvaluationBatchStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+model AgentEvaluationBatch {
+  id String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id")
+  userId String @map("user_id")
+  status AgentEvaluationBatchStatus @default(PENDING)
+  caseIds String[] @map("case_ids")
+  suite String?
+  repeatCount Int @map("repeat_count")
+  totalExecutions Int @map("total_executions")
+  completedExecutions Int @default(0) @map("completed_executions")
+  successfulExecutions Int @default(0) @map("successful_executions")
+  failedExecutions Int @default(0) @map("failed_executions")
+  currentCaseId String? @map("current_case_id") @db.Uuid
+  currentAttempt Int? @map("current_attempt")
+  cancelRequestedAt DateTime? @map("cancel_requested_at")
+  workerId String? @map("worker_id")
+  leaseUntil DateTime? @map("lease_until")
+  failureCode String? @map("failure_code")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  startedAt DateTime? @map("started_at")
+  finishedAt DateTime? @map("finished_at")
+  runs AgentEvaluationRun[]
+
+  @@index([tenantId, userId, createdAt])
+  @@index([status, leaseUntil])
+  @@map("agent_evaluation_batches")
 }
