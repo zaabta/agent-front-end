@@ -158,6 +158,47 @@ model Message {
   @@map("messages")
 }
 
+model AgentExecutionLog {
+  messageId      String   @id @map("message_id") @db.Uuid
+  tenantId       String   @map("tenant_id")
+  userId         String   @map("user_id")
+  conversationId String   @map("conversation_id") @db.Uuid
+  question       String   @db.Text
+  diagnostics    Json     @default("[]")
+  timing         Json?
+  outcome        String?
+  executionStatus String? @map("execution_status")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([tenantId, userId, createdAt])
+  @@index([conversationId, createdAt])
+  @@map("agent_execution_logs")
+}
+
+model AgentAnswerFeedback {
+  id             String           @id @default(uuid()) @db.Uuid
+  tenantId       String           @map("tenant_id")
+  userId         String           @map("user_id")
+  conversationId String           @map("conversation_id") @db.Uuid
+  messageId      String           @map("message_id") @db.Uuid
+  vote           AgentAnswerVote
+  question       String           @db.Text
+  answer         String           @db.Text
+  executionLog   Json             @map("execution_log")
+  usage          Json
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  @@index([tenantId, userId, createdAt])
+  @@index([conversationId, messageId, createdAt])
+  @@map("agent_answer_feedback")
+}
+
+enum AgentAnswerVote {
+  LIKE
+  DISLIKE
+  CLEAR
+}
+
 // Small, durable conversation state. Evidence references are hints only; every
 // document search still runs through the tenant/user-scoped TypeGraph tools.
 model ConversationContext {

@@ -34,6 +34,7 @@ import { InstallationOwnerOnly } from '../auth/installation-owner.decorator.js';
 import { safeAgentClientResponse, safeAgentErrorMessage, safeAgentFailure } from './graph/provider-errors.js';
 import { AgentRunCancelledError, AgentRunCapacityError } from './active-run-registry.js';
 import { randomUUID } from 'node:crypto';
+import { AgentAnswerVote } from '@prisma/client';
 
 interface AgentBody {
   message?: string;
@@ -254,6 +255,25 @@ export class AgentController {
   cancelRun(@Param('runId') runId: string, @CurrentPrincipal() principal: AuthPrincipal) {
     if (!isUuid(runId)) throw new NotFoundException('AGENT_RUN_NOT_FOUND');
     return this.agent.cancelRun(runId, principal);
+  }
+
+  @Post('messages/:id/feedback')
+  @ApiOperation({ summary: 'Save feedback and a private snapshot of an assistant answer and its execution data' })
+  @ApiParam({ name: 'id', description: 'Assistant message UUID.' })
+  @ApiBody({ schema: { type: 'object', required: ['vote'], properties: { vote: { type: 'string', enum: ['like', 'dislike', 'clear'] } } } })
+  async answerFeedback(
+    @Param('id') id: string,
+    @Body() body: { vote?: unknown },
+    @CurrentPrincipal() principal: AuthPrincipal,
+  ) {
+    if (!isUuid(id)) throw new BadRequestException('INVALID_MESSAGE_ID');
+    const votes: Record<string, AgentAnswerVote> = {
+      like: AgentAnswerVote.LIKE,
+      dislike: AgentAnswerVote.DISLIKE,
+      clear: AgentAnswerVote.CLEAR,
+    };
+    if (typeof body?.vote !== 'string' || !Object.hasOwn(votes, body.vote)) throw new BadRequestException('INVALID_ANSWER_FEEDBACK');
+    return this.agent.recordAnswerFeedback(id, votes[body.vote], principal);
   }
 
   @Post('conversations')

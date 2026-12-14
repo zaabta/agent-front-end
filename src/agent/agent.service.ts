@@ -1,6 +1,6 @@
 import { BackendTools } from './tools/backend-tools.js';
 import { structuredSelectionSchema, type StructuredSelection } from './conversation/structured-selection.js';
-import { Inject, Injectable, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TypegraphService } from '../typegraph/typegraph.service.js';
 import { config } from '../config.js';
@@ -19,7 +19,7 @@ import { persistUsage } from '../llm-admin/usage-recorder.js';
 import { createLangGraphOrchestrator } from './graph/langgraph-orchestrator.js';
 import type { PendingToolCall } from './graph/langgraph-orchestrator.js';
 import type { CachedToolEvidence } from './tools/tool-registry.js';
-import type { Prisma } from '@prisma/client';
+import { AgentAnswerVote, type Prisma } from '@prisma/client';
 import { loadPrivacyPolicyConfig } from '../privacy/privacy-policies.js';
 import { AtomicSqlAnalyticsService } from './semantic/atomic-sql-analytics.service.js';
 import { LLM_ROLE } from '../llm-admin/llm-admin.constants.js';
@@ -237,6 +237,59 @@ export class AgentService implements OnModuleDestroy {
     return { id: conversationId, deletedAt };
   }
 
+  async recordAnswerFeedback(messageId: string, vote: AgentAnswerVote, principal: AuthPrincipal) {
+    const answer = await this.prisma.message.findFirst({
+      where: {
+        id: messageId,
+        role: 'assistant',
+        conversation: { tenantId: principal.tenantId, ownerId: principal.userId, deletedAt: null },
+      },
+      select: { id: true, conversationId: true, content: true, status: true, createdAt: true },
+    });
+    if (!answer || answer.status !== 'completed') throw new NotFoundException('ANSWER_NOT_FOUND');
+
+    const [question, executionLog, usage] = await Promise.all([
+      this.prisma.message.findFirst({
+        where: { conversationId: answer.conversationId, role: 'user', createdAt: { lte: answer.createdAt } },
+        orderBy: { createdAt: 'desc' },
+        select: { content: true },
+      }),
+      this.prisma.agentExecutionLog.findFirst({
+        where: { messageId: answer.id, tenantId: principal.tenantId, userId: principal.userId },
+        select: { question: true, diagnostics: true, timing: true, outcome: true, executionStatus: true },
+      }),
+      this.prisma.llmUsage.findMany({
+        where: {
+          tenantId: principal.tenantId,
+          userId: principal.userId,
+          conversationId: answer.conversationId,
+          logicalRequestId: answer.id,
+        },
+        orderBy: { createdAt: 'asc' },
+        take: 100,
+        select: { role: true, provider: true, modelId: true, inputTokens: true, outputTokens: true, totalTokens: true, status: true, latencyMs: true },
+      }),
+    ]);
+    const questionText = executionLog?.question ?? question?.content;
+    if (questionText === undefined) throw new BadRequestException('ANSWER_QUESTION_NOT_FOUND');
+
+    const feedback = await this.prisma.agentAnswerFeedback.create({
+      data: {
+        tenantId: principal.tenantId,
+        userId: principal.userId,
+        conversationId: answer.conversationId,
+        messageId: answer.id,
+        vote,
+        question: questionText,
+        answer: answer.content,
+        executionLog: JSON.parse(JSON.stringify(executionLog ?? { diagnostics: [], timing: null, outcome: null, executionStatus: null })) as Prisma.InputJsonValue,
+        usage: JSON.parse(JSON.stringify(usage)) as Prisma.InputJsonValue,
+      },
+      select: { id: true, vote: true, createdAt: true },
+    });
+    return feedback;
+  }
+
   async listMemories(principal: AuthPrincipal) {
     return this.userMemory.list(principal);
   }
@@ -400,13 +453,20 @@ export class AgentService implements OnModuleDestroy {
     onDiagnostic?: (event: Record<string, unknown>) => void,
   ) {
     const startedAt = performance.now();
+    const diagnostics: Record<string, unknown>[] = [];
+    let omittedDiagnostics = 0;
+    const captureDiagnostic = (event: Record<string, unknown>) => {
+      if (diagnostics.length < 100) diagnostics.push(event);
+      else omittedDiagnostics++;
+      onDiagnostic?.(event);
+    };
     const turn = await this.beginTurn(message, conversationId, principal);
     let graph;
     try {
       graph = await this.createGraph(principal, runtime, undefined, {
       conversationId: turn.conversationId,
       logicalRequestId: turn.assistantMessageId,
-      }, capabilities, onDiagnostic);
+      }, capabilities, captureDiagnostic);
       const final = await graph.invoke({
         message,
         history: turn.prompt.slice(0, -1),
@@ -434,6 +494,14 @@ export class AgentService implements OnModuleDestroy {
         final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
         final.outcome === 'failure' ? undefined : final.toolEvidence ?? [],
       );
+      await this.persistExecutionLog(turn.assistantMessageId, turn.conversationId, message, principal, {
+        diagnostics: omittedDiagnostics
+          ? [...diagnostics.slice(0, 99), { event: 'diagnostics_truncated', omittedEvents: omittedDiagnostics }]
+          : diagnostics,
+        timing: { totalMs: Math.round(performance.now() - startedAt), llmCalls: final.llmCalls },
+        outcome: final.outcome,
+        executionStatus: final.executionStatus,
+      });
       return {
         answer: final.answer,
         sources: final.sources,
@@ -477,6 +545,12 @@ export class AgentService implements OnModuleDestroy {
     runtime: RuntimeModelInput,
   ): Promise<AgentStreamResult> {
     const startedAt = performance.now();
+    const diagnostics: Record<string, unknown>[] = [];
+    let omittedDiagnostics = 0;
+    const captureDiagnostic = (event: Record<string, unknown>) => {
+      if (diagnostics.length < 100) diagnostics.push(event);
+      else omittedDiagnostics++;
+    };
     const turn = await this.beginTurn(message, conversationId, principal);
     this.activeRuns.bindConversation(runId, turn.conversationId);
     await write('status', {
@@ -499,6 +573,8 @@ export class AgentService implements OnModuleDestroy {
           await write(event, data);
         },
         { conversationId: turn.conversationId, logicalRequestId: turn.assistantMessageId },
+        undefined,
+        captureDiagnostic,
       );
       const final = await graph.invoke({
         message,
@@ -528,6 +604,14 @@ export class AgentService implements OnModuleDestroy {
         final.outcome === 'failure' ? undefined : final.pendingToolCall ?? null,
         final.outcome === 'failure' ? undefined : final.toolEvidence ?? [],
       );
+      await this.persistExecutionLog(turn.assistantMessageId, turn.conversationId, message, principal, {
+        diagnostics: omittedDiagnostics
+          ? [...diagnostics.slice(0, 99), { event: 'diagnostics_truncated', omittedEvents: omittedDiagnostics }]
+          : diagnostics,
+        timing: { totalMs: Math.round(performance.now() - startedAt), llmCalls: final.llmCalls },
+        outcome: final.outcome,
+        executionStatus: final.executionStatus,
+      });
       await write('sources', { sources: final.sources });
       timeToFirstTextMs = Math.round(performance.now() - startedAt);
       await write('text-delta', { text: final.answer, verification: final.verificationStatus });
@@ -792,6 +876,36 @@ export class AgentService implements OnModuleDestroy {
         return;
       }
       throw error;
+    }
+  }
+
+  private async persistExecutionLog(
+    messageId: string,
+    conversationId: string,
+    question: string,
+    principal: AuthPrincipal,
+    result: { diagnostics: Record<string, unknown>[]; timing: Record<string, number>; outcome: string; executionStatus: string },
+  ) {
+    try {
+      const diagnostics = JSON.parse(JSON.stringify(result.diagnostics)) as Prisma.InputJsonValue;
+      const timing = JSON.parse(JSON.stringify(result.timing)) as Prisma.InputJsonValue;
+      await this.prisma.agentExecutionLog.upsert({
+        where: { messageId },
+        create: {
+          messageId,
+          tenantId: principal.tenantId,
+          userId: principal.userId,
+          conversationId,
+          question,
+          diagnostics,
+          timing,
+          outcome: result.outcome,
+          executionStatus: result.executionStatus,
+        },
+        update: { question, diagnostics, timing, outcome: result.outcome, executionStatus: result.executionStatus },
+      });
+    } catch {
+      console.warn(JSON.stringify({ event: 'agent_execution_log_persistence_failed', messageId }));
     }
   }
 
