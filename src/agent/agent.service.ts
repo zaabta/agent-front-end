@@ -860,7 +860,12 @@ export class AgentService implements OnModuleDestroy {
       )
         return [];
       try {
-        if (JSON.stringify({ input: evidence.input, inputSchema: evidence.inputSchema, data: evidence.data, outputSchema: evidence.outputSchema }).length > 6000) return [];
+        const cacheLimit = semanticTool ? 160_000 : 6000;
+        const size = JSON.stringify({ input: evidence.input, inputSchema: evidence.inputSchema, data: evidence.data, outputSchema: evidence.outputSchema }).length;
+        if (size > cacheLimit) {
+          console.info(JSON.stringify({ event: 'agent_evidence_cache_rejected', reason: 'size_limit', toolId: evidence.toolId, size, cacheLimit }));
+          return [];
+        }
       } catch {
         return [];
       }
