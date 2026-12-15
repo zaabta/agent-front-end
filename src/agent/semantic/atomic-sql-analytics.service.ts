@@ -1,3 +1,4 @@
+import { completedSqlProvenance } from './execution-provenance.js';
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
@@ -163,7 +164,9 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
       return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
         limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
-        orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure };
+        orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure,
+        provenance: completedSqlProvenance({ sql: validated.sql, parameters: validated.parameters,
+          limit: validated.limit, shape: validated.executionShape, rowCount: normalizedRows.length }) };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;

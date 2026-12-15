@@ -202,8 +202,27 @@ export class AgentService implements OnModuleDestroy {
     const hasMore = rows.length > limit;
     const messages = rows.slice(0, limit);
     const nextCursor = hasMore ? messages.at(-1)?.id : null;
+    const feedbackRows = messages.some((item) => item.role === 'assistant')
+      ? await this.prisma.agentAnswerFeedback.findMany({
+          where: {
+            tenantId: principal.tenantId,
+            userId: principal.userId,
+            conversationId,
+            messageId: { in: messages.filter((item) => item.role === 'assistant').map((item) => item.id) },
+          },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          distinct: ['messageId'],
+          select: { messageId: true, vote: true },
+        })
+      : [];
+    const answerFeedback: Record<string, 'like' | 'dislike'> = {};
+    for (const feedback of feedbackRows) {
+      if (feedback.vote !== AgentAnswerVote.CLEAR)
+        answerFeedback[feedback.messageId] = feedback.vote === AgentAnswerVote.LIKE ? 'like' : 'dislike';
+    }
     return {
       ...conversation,
+      answerFeedback,
       hasMore,
       nextCursor,
       meta: { limit, count: messages.length, hasMore, nextCursor, direction: 'older' as const },
@@ -845,7 +864,22 @@ export class AgentService implements OnModuleDestroy {
       } catch {
         return [];
       }
+      const scope = evidence.scope as CachedToolEvidence['scope'];
+      const execution = evidence.execution as CachedToolEvidence['execution'];
+      const validScope = scope && typeof scope.tenantId === 'string' && scope.tenantId.length > 0 &&
+        typeof scope.userId === 'string' && scope.userId.length > 0;
+      const metadata = execution?.evidence;
+      const validExecution = execution?.status === 'completed' && metadata?.execution === 'completed' &&
+        metadata.authorization === 'authorized' &&
+        ['complete', 'not_assessed'].includes(metadata.completeness) &&
+        typeof metadata.intentSatisfied === 'boolean' &&
+        ['verified', 'unverified', 'not_applicable'].includes(metadata.answerVerified) &&
+        typeof metadata.reason === 'string';
+      // Never promote legacy or malformed SQL cache entries to authorized evidence.
+      if (semanticTool && (!validScope || !validExecution)) return [];
       return [{
+        ...(validScope && scope ? { scope: { tenantId: scope.tenantId, userId: scope.userId } } : {}),
+        ...(validScope && validExecution ? { execution } : {}),
         toolId: evidence.toolId,
         version: evidence.version as number,
         input: evidence.input,

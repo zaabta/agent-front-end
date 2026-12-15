@@ -1,4 +1,5 @@
-import { renderCompleteRows } from '../semantic/result-renderer.js';
+import { renderLocalTable } from '../semantic/local-table-gate.js';
+import { renderCompleteRows, renderLocalScalar } from '../semantic/result-renderer.js';
 import { missingRowBindings } from '../semantic/answer-completeness.js';
 import { evaluateLocalMeasure } from '../semantic/local-measure-gate.js';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
@@ -118,6 +119,16 @@ export function createAnswerProvider(deps: {
     const startProgress = () => state.progress?.('stage', { stage: 'answer_provider', status: 'in_progress', message: 'Preparing response' });
     await startProgress();
     const clarification = plan.operation === 'clarify';
+    if (clarification && plan.reply?.trim()) {
+      const answer = deps.privacy.restoreForAnswer(plan.reply.trim());
+      if (answer.trim() && !/⟪ICN_(?:MASKED_VALUE|TRUSTED_METADATA)_|⟦VALUE:|\[FR_|ICNCELL_|\[REDACTED/.test(answer)) {
+        await state.progress?.('clarification_required', { question: answer, missingFields: state.pendingToolCall?.missingFields ?? plan.missingFields ?? [] });
+        await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+        return { answer, evidenceReferences: [], sources: [], persistenceSources: [], citationValidation: 'no-evidence' as const,
+          verificationStatus: 'not_required' as const, outcome: 'clarification' as const, llmCalls: state.llmCalls };
+      }
+    }
+
     const documentIds = [...new Set(state.toolResults.flatMap((item) => item.kind === 'documents'
       ? ((item.result as any)?.hits ?? []).map((hit: any) => hit?.citation?.documentId)
       : item.kind === 'structured' ? ((item.result as any)?.records ?? []).map((record: any) => record?.documentId ?? record?.source?.documentId) : [])
@@ -125,14 +136,31 @@ export function createAnswerProvider(deps: {
     const classifications = deps.resolveDocumentClassifications && documentIds.length
       ? await deps.resolveDocumentClassifications(documentIds, state.principal.tenantId) : new Map<string, string>();
     const prepared = toolResultsPrompt(state.toolResults, deps.privacy as PrivacyGateway, state.principal, classifications);
-    // Compute only on explicitly authorized aggregate operands, never on
-    // restored references. A pair-specific policy approves their comparability.
-    const local = evaluateLocalMeasure(state, plan, prepared.promptResults.length, deps.privacy);
+    // Compute only on authorized complete evidence, never on restored references.
+    // The planner establishes grain; the local gate enforces the field contract.
+    if (plan.localMeasure && 'fields' in plan.localMeasure) {
+      const answer = renderLocalTable(state, { ...plan, localMeasure: plan.localMeasure }, prepared.promptResults, deps.privacy);
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId, mode: answer === undefined ? 'local_table_unavailable' : 'deterministic_local_table' });
+      await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+      return { answer: answer ?? 'The requested table could not be completed under the current evidence and privacy constraints.', evidenceReferences: [], sources: [], persistenceSources: prepared.sources, citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const, outcome: answer === undefined ? 'empty' as const : 'success' as const, llmCalls: state.llmCalls };
+    }
+    const local = evaluateLocalMeasure(state, { ...plan, localMeasure: plan.localMeasure && !('fields' in plan.localMeasure) ? plan.localMeasure : undefined }, prepared.promptResults.length, deps.privacy);
     reportDiagnostic({ event: 'agent_local_measure_gate', requestId: state.requestId,
       status: local.status, ...(local.status === 'skipped' ? { reason: local.reason } : {}) });
-    if (local.status === 'ok' && prepared.promptResults[0]?.toolId === 'sql_analytics') {
-      const item = prepared.promptResults[0];
-      item.result = { ...item.result, localMeasure: { kind: local.kind, value: local.value } };
+    // A selected local computation must not silently fall through to model arithmetic.
+    if (plan.localMeasure && state.route === 'workspace' && plan.operation === 'respond') {
+      const restored = local.status === 'ok' ? deps.privacy.restoreForAnswer(local.value) : undefined;
+      const rendered = renderLocalScalar(plan.localMeasure.kind, restored);
+      const valid = rendered !== undefined;
+      const answer = rendered ?? 'The requested calculation could not be completed under the current evidence and privacy constraints.';
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId,
+        mode: valid ? 'deterministic_scalar' : 'local_measure_unavailable',
+        reason: local.status === 'skipped' ? local.reason : valid ? 'authorized_local_measure' : 'restoration_unavailable' });
+      await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+      return { answer, evidenceReferences: [], sources: [], persistenceSources: prepared.sources,
+        citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const,
+        outcome: valid ? 'success' as const : 'empty' as const,
+        ...(!valid ? { terminationReason: 'local_measure_unavailable' } : {}), llmCalls: state.llmCalls };
     }
     const executionIncomplete = state.toolResults.some((item) => item.execution &&
       (item.execution.status !== 'completed' || item.execution.evidence.authorization !== 'authorized' ||
@@ -150,6 +178,7 @@ export function createAnswerProvider(deps: {
       let renderRejection: string | undefined;
       const answer = renderCompleteRows({ raw: entry.result, protectedResult: item?.result,
         fields: plan.allRows?.fields ?? [],
+        allowIntentionalTopN: entry.execution?.evidence.reason === 'intentional_top_n',
         authorized: entry.name === 'sql_analytics' && item?.toolId === 'sql_analytics' &&
           entry.scope?.tenantId === state.principal.tenantId && entry.scope?.userId === state.principal.userId &&
           entry.execution?.status === 'completed' && entry.execution.evidence.authorization === 'authorized' &&

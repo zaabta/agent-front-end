@@ -1,3 +1,4 @@
+import { describeExecutionShape, type SqlExecutionShape } from './execution-provenance.js';
 import { parse } from 'libpg-query';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
 
@@ -14,6 +15,7 @@ export type ValidatedSql = {
   parameters: SqlParameter[];
   limit: number;
   hasOrdering: boolean;
+  executionShape: SqlExecutionShape;
   resultStructure: { ordering: Array<{ column: string | null; direction: 'asc' | 'desc' | 'unknown' }>; grouped: boolean; distinct: boolean };
   columns: Array<{ name: string; type: string; format?: string; classification: 'INTERNAL' | 'AGGREGATE' }>;
 };
@@ -349,6 +351,7 @@ export async function validateAtomicSql(
     return { column, direction };
   });
   return { sql, parameters, limit: finalResultLimit, hasOrdering: ordering.length > 0, columns,
+    executionShape: describeExecutionShape(root, parameters.length),
     resultStructure: { ordering, grouped: Boolean(root.SelectStmt.groupClause?.length), distinct: Boolean(root.SelectStmt.distinctClause?.length) } };
 
   function readFrom(value: unknown, scope: Scope, depth: number): Source {

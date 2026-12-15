@@ -26,3 +26,24 @@ test('reject incomplete and missing or protected values',()=>{
   assert.deepEqual(processEvidence({...input,complete:false},{kind:'coverage'}),{status:'ok',complete:false,rowCount:3});
   for(const score of [null,undefined,'ICNCELL_T1_1_1_END','[REDACTED]',Infinity,'',true]) assert.deepEqual(processEvidence({complete:true,rows:[{score}]},{kind:'sum',field:'score'}),{status:'unavailable',reason:'missing_value'});
 });
+
+test('decimal accumulation avoids binary addition drift', () => {
+  const rows = [{ x: 0.1 }, { x: '0.2' }, { x: 0.3 }];
+  assert.deepEqual(processEvidence({complete:true,rows},{kind:'sum',field:'x'}),{status:'ok',complete:true,value:0.6});
+  assert.deepEqual(processEvidence({complete:true,rows},{kind:'avg',field:'x'}),{status:'ok',complete:true,value:0.2});
+  assert.deepEqual(processEvidence({complete:true,rows:[{a:0.1,b:0.3}]},{kind:'difference',from:'a',to:'b',rowIndex:0}),{status:'ok',complete:true,value:0.2});
+});
+
+test('distinct count excludes null and preserves exact string equality', () => {
+  assert.deepEqual(processEvidence({complete:true,rows:[{x:'A'},{x:'A'},{x:'a'},{x:null}]},{kind:'distinct_count',field:'x'}),{status:'ok',complete:true,value:2});
+  for (const x of [undefined, 1, '[REDACTED]', '⟦VALUE:STRING:fake⟧']) assert.equal(processEvidence({complete:true,rows:[{x}]},{kind:'distinct_count',field:'x'}).status,'unavailable');
+  assert.equal(processEvidence({complete:false,rows:[]},{kind:'distinct_count',field:'x'}).status,'unavailable');
+});
+
+test('tabular ranking, extrema ties, numeric filtering and decimal grouping', () => {
+  const input = { complete: true, rows: [{k:'a',n:0.1},{k:'a',n:0.2},{k:'b',n:0.2}] };
+  assert.deepEqual(processEvidence(input,{kind:'ranking',field:'n',direction:'desc'}),{status:'ok',complete:true,rowIndices:[1,2,0]});
+  assert.deepEqual(processEvidence(input,{kind:'extreme_ties',field:'n',direction:'desc'}),{status:'ok',complete:true,rowIndices:[1,2]});
+  assert.deepEqual(processEvidence(input,{kind:'filter',field:'n',comparator:'gt',threshold:0.1}),{status:'ok',complete:true,rowIndices:[1,2]});
+  assert.deepEqual(processEvidence(input,{kind:'group',field:'k',measure:'n'}),{status:'ok',complete:true,groups:[{rowIndices:[0,1],sum:0.3},{rowIndices:[2],sum:0.2}]});
+});

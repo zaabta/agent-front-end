@@ -1276,6 +1276,7 @@ function Agent() {
   const streamVerificationRef = useRef<"provisional" | "verified" | "">("");
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const searchComposerRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const qc = useQueryClient();
   const conversations = useInfiniteQuery({
     queryKey: ["conversations"],
@@ -1392,10 +1393,13 @@ function Agent() {
     }
   }
   function toggleAnswerFeedback(id: string, vote: "like" | "dislike") {
-    setAnswerFeedback((current) => ({
-      ...current,
-      [id]: current[id] === vote ? null : vote,
-    }));
+    const previous = answerFeedback[id] ?? null;
+    const next = previous === vote ? null : vote;
+    setAnswerFeedback((current) => ({ ...current, [id]: next }));
+    if (!id || id === "streaming") return;
+    void api.saveAnswerFeedback(id, next).catch(() =>
+      setAnswerFeedback((current) => current[id] === next ? { ...current, [id]: previous } : current),
+    );
   }
   const detachStream = useCallback(() => {
     activeStreamSequenceRef.current = ++streamSequenceRef.current;
@@ -1844,6 +1848,14 @@ function Agent() {
       !(duplicatePersistedFailure && item.id === latestAssistantMessage?.id),
   );
   useEffect(() => {
+    if (!streaming || streamFinalized) return;
+    const chat = chatScrollRef.current;
+    if (chat) chat.scrollTop = chat.scrollHeight;
+  }, [streaming, streamFinalized, streamStatus, streamText, visibleMessageRows.length]);
+  useEffect(() => {
+    setAnswerFeedback(conversation.data?.answerFeedback ?? {});
+  }, [conversation.data?.id]);
+  useEffect(() => {
     if (
       mode !== "agent" ||
       !conversations.isSuccess ||
@@ -1978,7 +1990,7 @@ function Agent() {
             )}
           </aside>
           <div className="chat-shell">
-            <div className="chat-scroll">
+            <div className="chat-scroll" ref={chatScrollRef}>
               {!conversationId ? (
                 <div className="chat-empty">
                   <div className="assistant-emblem">
@@ -2182,7 +2194,7 @@ function Agent() {
                         )}
                         {streamFinalized && !!streamText && (
                           <AnswerActions
-                            feedback={answerFeedback.streaming ?? null}
+                            feedback={answerFeedback[activeTurnId] ?? null}
                             copied={copiedId === "streaming"}
                             copyError={copyErrorId === "streaming"}
                             onCopy={() =>
@@ -2192,7 +2204,7 @@ function Agent() {
                               )
                             }
                             onFeedback={(vote) =>
-                              toggleAnswerFeedback("streaming", vote)
+                              toggleAnswerFeedback(activeTurnId, vote)
                             }
                           />
                         )}

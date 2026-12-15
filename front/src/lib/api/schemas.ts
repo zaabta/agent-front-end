@@ -736,6 +736,7 @@ export const conversationSchema = z.object({
   title: z.string().nullable().optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
+  answerFeedback: z.record(z.string(), z.enum(["like", "dislike"])).optional(),
   lastMessage: conversationLastMessageSchema.nullable().optional(),
   messages: z.array(agentMessageSchema).optional(),
   messagesNextCursor: z.string().nullable().optional(),

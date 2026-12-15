@@ -242,6 +242,9 @@ export async function runAtomicSqlQuestion(input: {
       const executed = await input.service.execute(restored.sql, restored.parameters, signal);
       console.info(JSON.stringify({ event: 'atomic_sql_query_complete', requestId: input.requestId, attempt: attempt + 1,
         sqlStructure: await describeAtomicSqlStructure(restored.sql), status: 'completed', rowCount: executed.rowCount,
+        executionProvenance: executed.provenance ? { executionId: executed.provenance.executionId,
+          shape: executed.provenance.shape, appliedLimit: executed.provenance.appliedLimit,
+          limitReached: executed.provenance.limitReached, scopeVerification: executed.provenance.scopeVerification } : undefined,
         durationMs: Math.round(performance.now() - startedAt) }));
       result = { ...executed, sqlReview: { decision: 'accept' as const }, execution: { status: 'completed' as const }, generationAttempts, resultScope };
       return { next: 'done' as const };

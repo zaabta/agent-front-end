@@ -946,8 +946,18 @@ export const api = {
       createdAt: parsed.data.createdAt ?? now,
       updatedAt: parsed.data.updatedAt ?? parsed.data.createdAt ?? now,
       lastMessage: parsed.data.lastMessage ?? null,
+      answerFeedback: parsed.data.answerFeedback ?? {},
       messages,
     };
+  },
+  async saveAnswerFeedback(messageId: string, vote: "like" | "dislike" | null) {
+    requireBase();
+    const { data } = await http.post(`/api/agent/messages/${encodeURIComponent(messageId)}/feedback`, {
+      vote: vote ?? "clear",
+    });
+    if (data?.vote !== (vote ? vote.toUpperCase() : "CLEAR") || typeof data?.id !== "string")
+      throw new ApiError(`Answer feedback response does not match the ${appConfig.name} API contract.`);
+    return data as { id: string; vote: "LIKE" | "DISLIKE" | "CLEAR"; createdAt: string };
   },
   async renameConversation(
     id: string,
@@ -1500,6 +1510,7 @@ const conversationSchemaBackend = z.object({
   title: z.string().nullable().optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
+  answerFeedback: z.record(z.string(), z.enum(["like", "dislike"])).optional(),
   lastMessage: z
     .object({
       id: z.string().optional(),

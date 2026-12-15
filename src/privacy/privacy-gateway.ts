@@ -338,28 +338,75 @@ export function createPrivacyGateway(
           classification(context.classification ?? context.documentClassification) !==
             PRIVACY_CLASSIFICATION.UNKNOWN,
       }),
-    // Explicit, tenant-scoped opt-in for a specific derived measure. Never grant
-    // permission merely because a provider is local or a source is readable.
-    authorizeLocalDerivation(fields: readonly string[], derivedPath: string): boolean {
-      if (!tenantId || !policyConfig.maskingEnabled || fields.length !== 2 ||
-          !fields.every(path => /^rows\[0\]\.[A-Za-z][A-Za-z0-9_]{0,63}$/.test(path)) ||
-          !/^derived\.(difference|percentage)\.[A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63}$/.test(derivedPath)) return false;
-      const paths = ['', 'rows', 'rows[0]', ...fields, derivedPath];
-      const decision = (fieldPath: string, providerTrust: PrivacyProviderTrust) =>
-        resolvePrivacyDecision(PRIVACY_CLASSIFICATION.AGGREGATE,
-          { source: 'registered-tool', fieldPath, providerTrust, tenantId }, policyConfig.rules).action;
-      // Term-dependent restrictions cannot safely be evaluated on a derived value
-      // without a separate policy contract. Fail closed in their presence.
-      if (policyConfig.sensitiveTerms.length || policyConfig.rules.some(rule => rule.enabled && rule.terms?.length)) return false;
-      return [...fields, derivedPath].every(fieldPath => policyConfig.rules.some(rule =>
-        rule.enabled && rule.action === PRIVACY_ACTION.ALLOW && rule.tenantId === tenantId &&
-        rule.source === 'registered-tool' && rule.classification === PRIVACY_CLASSIFICATION.AGGREGATE &&
-        rule.providerTrust === PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL && rule.fieldPath === fieldPath)) &&
-        paths.every(path => decision(path, PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL) === PRIVACY_ACTION.ALLOW &&
-          [PRIVACY_ACTION.ALLOW, PRIVACY_ACTION.MASK].some(action => action === decision(path, trust())));
+    // Local computation is independent of reversible masking and tenant presence.
+    // Existing evidence authorization and effective privacy restrictions still apply.
+    authorizeLocalDerivation(
+      fields: readonly string[],
+      derivedPath: string,
+      values: readonly unknown[] = [],
+      derivedValue?: number,
+    ): true | 'local_policy_term_match' | 'local_policy_field_denied' | 'local_policy_output_denied' | 'local_policy_invalid_path' {
+      const pair = /^derived\.(difference|percentage)\.([A-Za-z][A-Za-z0-9_]{0,63})\.([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(derivedPath);
+      const scalar = /^derived\.(sum|avg|min|max|count|distinct_count)\.([A-Za-z][A-Za-z0-9_]{0,63})$/.exec(derivedPath);
+      const table = /^derived\.(top|bottom|ranking|extreme_ties|filter|group)\.([A-Za-z][A-Za-z0-9_]{0,63})(?:\.([A-Za-z][A-Za-z0-9_]{0,63}))?$/.exec(derivedPath);
+      if (table) {
+        const names = table[1] === 'group' ? [table[2], table[3]] : [table[2]];
+        if ((table[1] === 'group') !== Boolean(table[3]) || names.some(n => !n) || new Set(names).size !== names.length || !fields.length || fields.length > 100 * names.length || fields.length % names.length || values.length !== fields.length || !fields.every((p,i) => p === `rows[${Math.floor(i/names.length)}].${names[i%names.length]}`)) return 'local_policy_invalid_path';
+      } else if (pair) {
+        if (pair[2] === pair[3] || fields.length !== 2 || fields[0] !== `rows[0].${pair[2]}` || fields[1] !== `rows[0].${pair[3]}`) return 'local_policy_invalid_path';
+      } else if (scalar) {
+        if (!fields.length || fields.length > 100 || !fields.every((path, index) => path === `rows[${index}].${scalar[2]}`)) return 'local_policy_invalid_path';
+      } else return 'local_policy_invalid_path';
+      if (values.length && values.length !== fields.length) return 'local_policy_invalid_path';
+      const paths = ['', 'rows', ...fields.map(path => path.slice(0, path.indexOf('.'))), ...fields, derivedPath];
+      const valueFor = (fieldPath: string): string | undefined => {
+        if (fieldPath === derivedPath) return derivedValue === undefined ? undefined : String(derivedValue);
+        const index = fields.indexOf(fieldPath);
+        const value = index < 0 ? undefined : values[index];
+        return value === undefined || value === null ? undefined : String(value);
+      };
+      const counting = scalar?.[1] === 'count' || scalar?.[1] === 'distinct_count';
+      if (counting && values.length !== fields.length) return 'local_policy_invalid_path';
+      const decision = (fieldPath: string, providerTrust: PrivacyProviderTrust, classified: PrivacyClassification = PRIVACY_CLASSIFICATION.AGGREGATE) =>
+        resolvePrivacyDecision(classified,
+          { source: 'registered-tool', fieldPath, providerTrust, tenantId }, policyConfig.rules, valueFor(fieldPath));
+      const globalTermMatch = [...values, ...(derivedValue === undefined ? [] : [derivedValue])].some(value => value !== undefined && value !== null &&
+        policyConfig.sensitiveTerms.length > 0 &&
+        scan(String(value), { only: ['custom_term'], terms: policyConfig.sensitiveTerms }).length > 0);
+      if (globalTermMatch || paths.some(path => {
+        const local = decision(path, PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL);
+        return local.matchingTerms.length > 0 && local.action !== PRIVACY_ACTION.ALLOW;
+      })) return 'local_policy_term_match';
+      for (const path of paths.slice(0, -1)) {
+        // Count operands can be INTERNAL or AGGREGATE. Require both policies
+        // to permit derivation rather than treating an internal label as aggregate.
+        for (const classified of (counting || table) ? [PRIVACY_CLASSIFICATION.AGGREGATE, PRIVACY_CLASSIFICATION.INTERNAL] : [PRIVACY_CLASSIFICATION.AGGREGATE]) {
+          const local = decision(path, PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL, classified).action;
+          const effective = decision(path, trust(), classified).action;
+          if (local !== PRIVACY_ACTION.ALLOW || (effective !== PRIVACY_ACTION.ALLOW && effective !== PRIVACY_ACTION.MASK))
+            return 'local_policy_field_denied';
+        }
+      }
+      if (table) {
+        for (const [i, field] of fields.entries()) {
+          for (const fieldPath of ['', 'rows', field.split('.')[0], field]) {
+            for (const classified of [PRIVACY_CLASSIFICATION.AGGREGATE, PRIVACY_CLASSIFICATION.INTERNAL]) {
+              for (const providerTrust of [PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL, trust()]) {
+                const d = resolvePrivacyDecision(classified, { source: 'registered-tool', fieldPath, providerTrust, tenantId }, policyConfig.rules, String(values[i]));
+                if (d.action !== PRIVACY_ACTION.ALLOW && (providerTrust === PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL || d.action !== PRIVACY_ACTION.MASK)) return 'local_policy_field_denied';
+              }
+            }
+          }
+        }
+      }
+      const localOutput = decision(derivedPath, PRIVACY_PROVIDER_TRUST_CATEGORY.LOCAL).action;
+      const effectiveOutput = decision(derivedPath, trust()).action;
+      return localOutput === PRIVACY_ACTION.ALLOW && (effectiveOutput === PRIVACY_ACTION.ALLOW || effectiveOutput === PRIVACY_ACTION.MASK)
+        ? true
+        : 'local_policy_output_denied';
     },
-    protectDerivedMeasure(value: number, fields: readonly string[], derivedPath: string): string | undefined {
-      if (!Number.isFinite(value) || !this.authorizeLocalDerivation(fields, derivedPath)) return undefined;
+    protectDerivedMeasure(value: number, fields: readonly string[], derivedPath: string, values: readonly unknown[] = []): string | undefined {
+      if (!Number.isFinite(value) || this.authorizeLocalDerivation(fields, derivedPath, values, value) !== true) return undefined;
       // Derived values are always opaque to the model, even under an ALLOW rule.
       return retainMaskedValue(String(value), 'NUMBER');
     },
@@ -457,13 +504,13 @@ export function createPrivacyGateway(
                 metadataContext, policyConfig.rules, key);
               if (context.source === 'registered-tool' && Object.hasOwn(props, key) &&
                   /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) &&
-                  policyConfig.rules.some(rule => rule.enabled && rule.action === PRIVACY_ACTION.ALLOW &&
-                    rule.source === 'schema-metadata' && !rule.terms?.length &&
+                  approval.action !== PRIVACY_ACTION.BLOCK &&
+                  approval.action !== PRIVACY_ACTION.REDACT &&
+                  !policyConfig.rules.some(rule => rule.enabled && rule.source === 'schema-metadata' &&
+                    rule.action === PRIVACY_ACTION.MASK &&
                     (!rule.fieldPath || rule.fieldPath === keyPath) &&
                     (!rule.tenantId || rule.tenantId === tenantId) &&
-                    (!rule.providerTrust || rule.providerTrust === fieldContext.providerTrust) &&
-                    (!rule.classification || rule.classification === PRIVACY_CLASSIFICATION.INTERNAL)) &&
-                  approval.action === PRIVACY_ACTION.ALLOW &&
+                    (!rule.providerTrust || rule.providerTrust === fieldContext.providerTrust)) &&
                   !scan(key, { preset: 'llm', terms }).some(finding => finding.detector !== 'high_entropy') &&
                   !scan(key, { only: ['custom_term'], terms }).length) {
                 approvedSchemaKeys.add(key);
@@ -570,7 +617,7 @@ export function createPrivacyGateway(
           let protectedValue = protectReferences(metadataProtected);
           // Only JSON property positions, never free text or JSON values.
           // Evaluate the original prompt policy before introducing markers.
-          if (purpose === 'answer' && decision.action !== PRIVACY_ACTION.REDACT &&
+          if (['answer', 'planner', 'router'].includes(purpose) && decision.action !== PRIVACY_ACTION.REDACT &&
               textDecision.action !== PRIVACY_ACTION.REDACT && policyConfig.maskingEnabled) {
             protectedValue = protectedValue.replace(/"([A-Za-z][A-Za-z0-9_]{0,63})"(?=\s*:)/g, (match, key: string) => {
               if (!approvedSchemaKeys.has(key) || typedReferences.has(key) ||
@@ -579,7 +626,10 @@ export function createPrivacyGateway(
               let marker: string;
               // Short, low-entropy placeholders avoid the detector flagging its own
               // metadata markers. Never reuse a token present in the original input.
-              do { marker = `zzm${index++}zz`; }
+              do {
+                if (index > 10000) return match;
+                marker = `zzm${index++}zz`;
+              }
               while (inputText.includes(marker) || markerMetadata.has(marker) ||
                 scan(marker, { preset: 'llm', enable: ['high_entropy'], terms: [...invocationTerms] }).length);
               markerMetadata.set(marker, key);
