@@ -241,7 +241,7 @@ export function createPlannerNode(deps: {
       .at(-1)?.requestedScope;
     const protectedPreviousScope = previousScope ? deps.privacy.protectEvidence(previousScope, undefined,
       { source: 'registered-tool', classification: 'INTERNAL' }) : null;
-    const scopePrompt = `Previous requested scope (not verified execution scope): ${JSON.stringify(protectedPreviousScope)}. For related requests preserve unchanged dimensions and values exactly. List explicitly added or overridden dimensions in changedDimensions, and only explicitly removed dimensions in removedDimensions. Use relation change for any addition, override or removal. Broadening one dimension does not remove another. Clarify ambiguous broadening. Use relation new only for unrelated requests.`;
+    const scopePrompt = `Previous requested scope (not verified execution scope): ${JSON.stringify(protectedPreviousScope)}. For related requests preserve unchanged dimensions and values exactly. List explicitly added or overridden dimensions in changedDimensions, and only explicitly removed dimensions in removedDimensions. Use relation change for any addition, override or removal. Broadening one dimension does not remove another. Clarify ambiguous broadening. Use relation new only for unrelated requests. For an unrelated workspace request without current-turn evidence, select an authorized retrieval action, not respond; set contextRelevant false, do not select prior evidence IDs or localMeasure, and use the new request scope. For a retrieval plan assess missing evidence as insufficient or partial. If the requested data is unavailable, do not invent a substitute.`;
     const method = structuredOutputMethod(runtime);
     const selectedModel = initialDecision
       ? deps.routerModel ?? createLangGraphModel(runtime)
@@ -268,11 +268,14 @@ export function createPlannerNode(deps: {
         initialDecision && state.catalog.length && !state.recoveryContext && !state.signal.aborted) {
         const assessment = candidate.evidenceAssessment;
         const hasCurrent = Boolean(state.currentToolResults?.length);
-        if (assessment?.status !== 'sufficient' || !assessment.evidenceIds.length ||
-          assessment.evidenceIds.some((id) => !eligibleEvidenceIds.has(id) ||
-            (hasCurrent ? !id.startsWith('T') : !id.startsWith('P'))) ||
-          (!hasCurrent && !candidate.contextRelevant)) {
-          ctx.addIssue({ code: 'custom', path: ['evidenceAssessment'],
+        const reason = assessment?.status !== 'sufficient' ? 'assessment_not_sufficient'
+          : !assessment.evidenceIds.length ? 'assessment_empty'
+          : assessment.evidenceIds.some(id => !eligibleEvidenceIds.has(id)) ? 'assessment_ineligible'
+          : assessment.evidenceIds.some(id => hasCurrent ? !id.startsWith('T') : !id.startsWith('P')) ? 'assessment_wrong_turn'
+          : !hasCurrent && candidate.scopeResolution?.relation === 'new' ? 'assessment_new_scope'
+          : !hasCurrent && !candidate.contextRelevant ? 'assessment_context_unrelated' : undefined;
+        if (reason) {
+          ctx.addIssue({ code: 'custom', path: ['evidenceAssessment'], params: { recoveryCode: reason },
             message: 'Workspace respond requires sufficient eligible evidence for the current request. Select an authorized retrieval action for missing evidence, or clarify only essential unresolved intent.' });
         }
       }

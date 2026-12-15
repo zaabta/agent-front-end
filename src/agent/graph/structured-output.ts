@@ -19,10 +19,26 @@ function diagnostic(value: unknown) {
   };
 }
 
+// Fixed developer-authored guidance only; never forward arbitrary validation messages or values.
+const recoveryGuidance: Readonly<Record<string, string>> = Object.freeze({
+  assessment_not_sufficient: 'Do not respond with workspace facts without sufficient evidence. Select an authorized retrieval action or clarify essential ambiguity.',
+  assessment_empty: 'No evidence was selected. Retrieve relevant evidence using an authorized tool; do not invent evidence IDs.',
+  assessment_ineligible: 'Selected evidence is not eligible. Retrieve relevant authorized evidence; do not reuse rejected IDs.',
+  assessment_wrong_turn: 'Use current T evidence when current results exist; otherwise only eligible P evidence for a related request.',
+  assessment_new_scope: 'This is a new unrelated scope. Select an authorized retrieval action with the new resolvedRequest; omit localMeasure and prior evidence IDs.',
+  assessment_context_unrelated: 'Previous evidence cannot answer an unrelated request. Select an authorized retrieval action for the current scope.',
+});
+function recoveryDetails(issue: z.ZodIssue) {
+  const code = issue.code === 'custom' ? issue.params?.recoveryCode : undefined;
+  return typeof code === 'string' && Object.hasOwn(recoveryGuidance, code)
+    ? { recoveryCode: code, recoveryGuidance: recoveryGuidance[code] } : {};
+}
+
 function validationIssues(error: z.ZodError) {
   return error.issues.slice(0, 12).map((issue) => ({
     path: issue.path.map((part) => typeof part === 'number' ? '[]' : typeof part === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(part) ? part : '*').join('.'),
     code: issue.code,
+    ...recoveryDetails(issue),
     ...(issue.code === 'invalid_value' && 'values' in issue && Array.isArray(issue.values)
       ? { expectedValues: issue.values.filter((value): value is string => typeof value === 'string').slice(0, 16) }
       : {}),
