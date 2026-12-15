@@ -1,0 +1,10 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { aggregateVerifiedPartitions, type VerifiedPartition } from '../src/agent/semantic/cross-evidence-aggregation.js';
+const a: VerifiedPartition = { executionId:'a',tenantId:'t',userId:'u',populationId:'p',snapshotId:'s',measureId:'m',grainId:'g',partitionDimensionId:'d',partitionValues:['1'],additive:true,complete:true,rows:[{k:'x',v:10},{k:'y',v:20}],measureField:'v',groupField:'k' };
+const b: VerifiedPartition = {...a,executionId:'b',partitionValues:['2'],rows:[{k:'x',v:30}]};
+const run = (partitions: VerifiedPartition[], kind:'sum'|'group'='sum', allowed=true) => aggregateVerifiedPartitions({partitions,principal:{tenantId:'t',userId:'u'},operation:{kind},verifyAndAuthorize:()=>allowed});
+test('disjoint additive partitions sum',()=>assert.deepEqual(run([a,b]),{status:'ok',complete:true,value:60}));
+test('groups across partitions',()=>assert.deepEqual(run([a,b],'group'),{status:'ok',complete:true,groups:[{rowIndices:[0,2],sum:40},{rowIndices:[1],sum:20}]}));
+test('reject overlapping partitions and duplicate execution',()=>{assert.equal(run([a,{...b,partitionValues:['1']}]).status,'unavailable');assert.equal(run([a,a]).status,'unavailable');});
+test('reject incompatible snapshot or principal or policy',()=>{assert.equal(run([a,{...b,snapshotId:'other'}]).status,'unavailable');assert.equal(run([a,{...b,userId:'other'}]).status,'unavailable');assert.equal(run([a,b],'sum',false).status,'unavailable');});
