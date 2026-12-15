@@ -1,4 +1,4 @@
-import { renderCompleteRows } from './result-renderer.js';
+import { renderCompleteRows, type Presentation } from './result-renderer.js';
 
 type Entry = { name: string; result: unknown; scope?: { tenantId: string; userId: string }; execution?: { status: string; evidence: { authorization: string; completeness: string } } };
 type Protected = { toolId: string; result: unknown } | undefined;
@@ -6,7 +6,7 @@ type Protected = { toolId: string; result: unknown } | undefined;
 // Preserve each result's boundary: equal schemas do not prove disjoint populations.
 export function renderMultiEvidence(input: {
   entries: readonly Entry[]; protectedResults: readonly Protected[];
-  evidenceIds: readonly string[]; fields: readonly string[];
+  presentation?: Presentation; evidenceIds: readonly string[]; fields: readonly string[];
   principal: { tenantId: string; userId: string }; restore: (value: unknown) => unknown;
 }): { answer: string; rows: number } | undefined {
   const { entries, protectedResults, evidenceIds, fields, principal, restore } = input;
@@ -27,7 +27,7 @@ export function renderMultiEvidence(input: {
         !/^[a-f0-9]{64}$/.test(fingerprint) || fingerprints.has(fingerprint) ||
         raw.provenance.returnedRows !== raw.rowCount || raw.provenance.shape?.offsetPresent !== false) return undefined;
     fingerprints.add(fingerprint);
-    const table = renderCompleteRows({ raw, protectedResult: item.result, fields, authorized: true, restore });
+    const table = renderCompleteRows({ raw, protectedResult: item.result, fields, presentation: input.presentation, authorized: true, restore });
     if (table === undefined) return undefined;
     rows += raw.rowCount;
     sections.push(`**T${i + 1}**\n\n${table}`);

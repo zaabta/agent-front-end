@@ -1,7 +1,26 @@
+// Presentation only: never change field identity or calculate from display values.
+export type Presentation = { locale: 'tr' | 'en' | 'ar'; field?: string };
+export function presentationFor(request: string, field?: string): Presentation {
+  const locale = /[\u0600-\u06ff]/.test(request) ? 'ar' : /[çğıöşüİÇĞÖŞÜ]|\b(toplam|mesai|saat|kaç|listele|ayında|departman|hesapla|nedir)\b/i.test(request) ? 'tr' : 'en';
+  return { locale, field };
+}
+const words: Record<string, string> = { department: 'Departman', name: 'Adı', total: 'Toplam', fm: 'Fazla Mesai', hours: 'Saat', hour: 'Saat', count: 'Sayısı', personnel: 'Personel', company: 'Şirket', year: 'Yıl', month: 'Ay', average: 'Ortalama', working: 'Çalışma', days: 'Gün', limit: 'Limit', excess: 'Aşım', status: 'Durum', date: 'Tarih', division: 'Bölüm', label: 'Adı', overtime: 'Fazla Mesai' };
+export function displayField(field: string, locale: Presentation['locale']): string {
+  const tokens = field.replace(/([a-z])([A-Z])/g, '$1_$2').split(/_+/).filter(Boolean);
+  if (locale === 'tr' && tokens.length > 1 && ['name','label'].includes(tokens[tokens.length-1])) tokens.pop();
+  return tokens.map(t => locale === 'tr' && Object.hasOwn(words,t.toLowerCase()) ? words[t.toLowerCase()] : t.charAt(0).toUpperCase()+t.slice(1)).join(' ');
+}
+// Group decimal digits as strings, preserving precision and trailing zeros.
+export function displayNumber(value: unknown, locale: Presentation['locale']): unknown {
+  if (typeof value !== 'string' && typeof value !== 'number') return value;
+  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(value));
+  if (!m) return value;
+  return m[1] + m[2].replace(/\B(?=(\d{3})+(?!\d))/g, locale === 'tr' ? '.' : ',') + (m[3] === undefined ? '' : (locale === 'tr' ? ',' : '.') + m[3]);
+}
 // Render only a complete, authorized SQL result selected by the planner.
 export function renderCompleteRows(input: {
   raw: any; protectedResult: any; fields: readonly string[];
-  onReject?: (reason: string) => void;
+  onReject?: (reason: string) => void; presentation?: Presentation;
   authorized: boolean; allowIntentionalTopN?: boolean; restore: (value: unknown) => unknown;
 }): string | undefined {
   const { raw, protectedResult, fields, authorized, restore } = input;
@@ -32,14 +51,26 @@ export function renderCompleteRows(input: {
   if (restored.some((row: unknown[]) => row.some(value => value !== null && !['string', 'number', 'boolean'].includes(typeof value) ||
       /⟪ICN_|⟦VALUE:|\[FR_|ICNCELL_/.test(String(value))))) return reject('restoration_contract');
   const line = (row: readonly unknown[]) => '| ' + row.map(escape).join(' | ') + ' |';
-  const answer = [line(fields), line(fields.map(() => '---')), ...restored.map(line)].join('\n');
+  const locale = input.presentation?.locale;
+  const headers = locale ? fields.map(field => displayField(field, locale)) : fields;
+  const uniqueHeaders = new Set(headers).size === headers.length ? headers : fields;
+  const displayRows = locale ? restored.map((row: unknown[]) => row.map((value, i) => raw.columns.some((c: any) => c.name === fields[i] && ['number', 'integer'].includes(c.type)) ? displayNumber(value, locale) : value)) : restored;
+  const answer = [line(uniqueHeaders), line(fields.map(() => '---')), ...displayRows.map(line)].join('\n');
   return answer.length <= 100_000 ? answer : reject('output_size_limit');
 }
 
 // Render only an already restored scalar. Do not guess units or expose raw schema names.
-export function renderLocalScalar(kind: string, restored: unknown): string | undefined {
+export function renderLocalScalar(kind: string, restored: unknown, presentation?: Presentation): string | undefined {
   if (typeof restored !== 'string' || !/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(restored) || !Number.isFinite(Number(restored))) return undefined;
   const labels: Record<string, string> = { count: 'COUNT', distinct_count: 'DISTINCT COUNT', sum: 'SUM', avg: 'AVG', min: 'MIN', max: 'MAX', difference: 'Δ', percentage: 'Δ%' };
   if (!Object.hasOwn(labels, kind)) return undefined;
+  if (presentation) {
+    const { locale, field } = presentation;
+    const localized: Record<string, string[]> = { sum: ['Toplam','Total','المجموع'], avg: ['Ortalama','Average','المتوسط'], count: ['Sayı','Count','العدد'], distinct_count: ['Benzersiz değer sayısı','Distinct count','عدد القيم المختلفة'], min: ['En düşük değer','Minimum','أقل قيمة'], max: ['En yüksek değer','Maximum','أعلى قيمة'], difference: ['Fark','Difference','الفرق'], percentage: ['Yüzdelik değişim','Percentage change','التغير المئوي'] };
+    const label = localized[kind][locale === 'tr' ? 0 : locale === 'ar' ? 2 : 1];
+    const metric = field ? ` (${displayField(field, locale)})` : '';
+    const number = displayNumber(restored, locale);
+    return `**${label}${metric}:** ${kind === 'percentage' && locale === 'tr' ? '%' : ''}${number}${kind === 'percentage' && locale !== 'tr' ? '%' : ''}`;
+  }
   return `**${labels[kind]}:** ${restored}${kind === 'percentage' ? '%' : ''}`;
 }

@@ -144,15 +144,19 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
     if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
     const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), this.getRelationships());
     try {
-      const rows = await this.prisma.$transaction(async (tx) => {
+      const { rows, snapshot } = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
         await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
         await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${QUERY_TIMEOUT_MS}ms'`);
         await tx.$executeRawUnsafe('SET LOCAL lock_timeout = \'3000ms\'');
         await tx.$executeRawUnsafe('SET LOCAL work_mem = \'16MB\'');
         await tx.$executeRawUnsafe('SET LOCAL max_parallel_workers_per_gather = 0');
-        return tx.$queryRawUnsafe<Record<string, unknown>[]>(validated.sql, ...validated.parameters);
-      }, { maxWait: 3_000, timeout: QUERY_TIMEOUT_MS + 3_000 });
+        const snapshots = await tx.$queryRawUnsafe<Array<{ snapshot: string }>>(
+          'SELECT pg_current_snapshot()::text AS snapshot');
+        const snapshot = snapshots[0]?.snapshot;
+        const rows = await tx.$queryRawUnsafe<Record<string, unknown>[]>(validated.sql, ...validated.parameters);
+        return { rows, snapshot };
+      }, { isolationLevel: 'RepeatableRead', maxWait: 3_000, timeout: QUERY_TIMEOUT_MS + 3_000 });
       if (rows.length > MAX_RESULT_ROWS) throw new Error('SQL_RESULT_LIMIT_EXCEEDED');
       if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
       const normalizedRows = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, value]) => [name,
@@ -165,8 +169,9 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
         limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
         orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure,
+        semanticContract: validated.semanticContract,
         provenance: completedSqlProvenance({ sql: validated.sql, parameters: validated.parameters,
-          limit: validated.limit, shape: validated.executionShape, rowCount: normalizedRows.length }) };
+          limit: validated.limit, shape: validated.executionShape, rowCount: normalizedRows.length, snapshot }) };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;

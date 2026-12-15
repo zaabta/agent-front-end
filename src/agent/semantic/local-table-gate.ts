@@ -1,9 +1,9 @@
 import { processEvidence, type EvidenceOperation } from './evidence-processor.js';
-import { renderCompleteRows } from './result-renderer.js';
+import { renderCompleteRows, type Presentation } from './result-renderer.js';
 
 type TableMeasure = { evidenceId: string; fields: string[] } & Extract<EvidenceOperation, { kind: 'top' | 'bottom' | 'ranking' | 'extreme_ties' | 'filter' | 'group' }>;
 type Policy = { authorizeLocalDerivation(fields: readonly string[], path: string, values: readonly unknown[], output?: number): unknown; protectDerivedMeasure(value: number, fields: readonly string[], path: string, values: readonly unknown[]): string | undefined; restoreForAnswer(value: unknown): unknown };
-export function renderLocalTable(state: { route: string; principal: { tenantId: string; userId: string }; toolResults: readonly any[] }, plan: { operation: string; localMeasure: TableMeasure; evidenceAssessment?: { status: string; evidenceIds: string[] } }, prepared: readonly any[], privacy: Policy): string | undefined {
+export function renderLocalTable(state: { route: string; principal: { tenantId: string; userId: string }; toolResults: readonly any[] }, plan: { operation: string; localMeasure: TableMeasure; evidenceAssessment?: { status: string; evidenceIds: string[] } }, prepared: readonly any[], privacy: Policy, presentation?: Presentation): string | undefined {
   const op = plan.localMeasure;
   const entry = state.toolResults[0], item = prepared[0], raw = entry?.result;
   if (state.route !== 'workspace' || plan.operation !== 'respond' || plan.evidenceAssessment?.status !== 'sufficient' || plan.evidenceAssessment.evidenceIds.length !== 1 || plan.evidenceAssessment.evidenceIds[0] !== 'T1' || op.evidenceId !== 'T1' || state.toolResults.length !== 1 || prepared.length !== 1 || entry?.name !== 'sql_analytics' || item?.toolId !== 'sql_analytics' || entry.scope?.tenantId !== state.principal.tenantId || entry.scope?.userId !== state.principal.userId || entry.execution?.status !== 'completed' || entry.execution.evidence.authorization !== 'authorized' || entry.execution.evidence.completeness !== 'complete') return;
@@ -31,5 +31,5 @@ export function renderLocalTable(state: { route: string; principal: { tenantId: 
     rows = result.rowIndices.map(i => item.result.rows[i]);
   }
   if (!rows.length) return 'No matching rows.';
-  return renderCompleteRows({ raw: {...raw,rows,rowCount:rows.length}, protectedResult:{rows}, fields:op.fields, authorized:true, restore:v=>privacy.restoreForAnswer(v) });
+  return renderCompleteRows({ raw: {...raw,rows,rowCount:rows.length}, protectedResult:{rows}, fields:op.fields, presentation, authorized:true, restore:v=>privacy.restoreForAnswer(v) });
 }

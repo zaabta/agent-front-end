@@ -32,12 +32,17 @@ export function describeExecutionShape(root: unknown, parameterCount: number): S
 }
 export function completedSqlProvenance(input: {
   sql: string; parameters: readonly (string | null)[]; limit: number;
-  shape: SqlExecutionShape; rowCount: number;
+  shape: SqlExecutionShape; rowCount: number; snapshot?: string;
 }) {
   return {
     version: 1 as const, source: 'sql_analytics' as const, executionId: randomUUID(),
     executedAt: new Date().toISOString(), executionStatus: 'completed' as const,
     fingerprint: createHmac('sha256', key).update(JSON.stringify([input.sql, input.parameters])).digest('hex'),
+    // Diagnostic visibility fingerprint only: matching MVCC snapshots do not
+    // establish a durable data version (e.g. non-MVCC sources or volatile views).
+    ...(typeof input.snapshot === 'string' && /^\d+:\d+:(?:\d+(?:,\d+)*)?$/.test(input.snapshot)
+      ? { snapshotFingerprint: createHmac('sha256', key).update(JSON.stringify(['pg-mvcc-v1', input.snapshot])).digest('hex') }
+      : {}),
     shape: input.shape, appliedLimit: input.limit, returnedRows: input.rowCount,
     limitReached: input.rowCount >= input.limit,
     // Execution facts alone do not prove semantic equivalence to user intent.
