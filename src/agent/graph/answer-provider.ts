@@ -1,3 +1,4 @@
+import { renderMultiEvidence } from '../semantic/multi-evidence-renderer.js';
 import { renderLocalTable } from '../semantic/local-table-gate.js';
 import { renderCompleteRows, renderLocalScalar } from '../semantic/result-renderer.js';
 import { missingRowBindings } from '../semantic/answer-completeness.js';
@@ -169,6 +170,19 @@ export function createAnswerProvider(deps: {
       (plan.evidenceAssessment?.status === 'partial' || plan.evidenceAssessment?.status === 'insufficient'));
     // Exhaustive SQL lists do not need a model to copy every cell. Keep the
     // original privacy-protected result and restore only selected fields locally.
+    if (state.route === 'workspace' && plan.operation === 'respond' && plan.allRows &&
+        plan.evidenceAssessment?.status === 'sufficient' && state.toolResults.length > 1 && !incomplete) {
+      const merged = renderMultiEvidence({ entries: state.toolResults, protectedResults: prepared.promptResults,
+        evidenceIds: plan.evidenceAssessment.evidenceIds, fields: plan.allRows.fields,
+        principal: state.principal, restore: value => deps.privacy.restoreForAnswer(value) });
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId,
+        mode: merged ? 'deterministic_multi_table' : 'multi_table_unavailable', rows: merged?.rows ?? 0 });
+      await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+      return { answer: merged?.answer ?? 'The requested complete tables could not be verified under the current evidence constraints.',
+        evidenceReferences: [], sources: [], persistenceSources: prepared.sources,
+        citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const,
+        outcome: merged ? 'success' as const : 'empty' as const, llmCalls: state.llmCalls };
+    }
     const canRenderCompleteRows = state.route === 'workspace' && plan.operation === 'respond' && plan.allRows &&
         plan.evidenceAssessment?.status === 'sufficient' && plan.evidenceAssessment.evidenceIds.length === 1 &&
         state.toolResults.length === 1 && prepared.promptResults.length === 1 && !incomplete;

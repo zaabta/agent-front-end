@@ -95,7 +95,7 @@ function toolCallKey(selection: { id: string; args: unknown }) {
 
 function cachedToolResults(evidence: CachedToolEvidence[], principal: AuthPrincipal): ToolResult[] {
   return evidence.map((item) => ({
-    name: item.toolId, kind: 'tool', capturedAt: item.capturedAt, invocationId: item.invocationId,
+    requestedScope: item.requestedScope, name: item.toolId, kind: 'tool', capturedAt: item.capturedAt, invocationId: item.invocationId,
     classification: item.classification, version: item.version, input: item.input, inputSchema: item.inputSchema,
     result: item.data, outputSchema: item.outputSchema,
     scope: item.scope ?? { tenantId: principal.tenantId, userId: principal.userId },
@@ -119,19 +119,23 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
     let inputSchema = entry.inputSchema;
     let outputSchema = entry.outputSchema;
     let data = entry.result;
+    // SQL results are already bounded by the execution service. Preserve complete
+    // rows in encrypted conversation storage, independently of prompt budgets.
+    const cacheLimit = entry.name === 'sql_analytics' ? 160_000 : 6000;
     try {
-      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000 && entry.name === 'sql_analytics') {
+      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > cacheLimit && entry.name === 'sql_analytics') {
         const result = entry.result as any;
         const rows = Array.isArray(result?.rows) ? result.rows.slice() : [];
-        while (rows.length && JSON.stringify({ input, inputSchema, data: { ...result, rows, contextTruncated: true }, outputSchema }).length > 6000) rows.pop();
+        while (rows.length && JSON.stringify({ input, inputSchema, data: { ...result, rows, contextTruncated: true }, outputSchema }).length > cacheLimit) rows.pop();
         data = { ...result, rows, contextTruncated: rows.length < (result.rowCount ?? rows.length), rowsOmitted: Math.max(0, (result.rowCount ?? rows.length) - rows.length) };
       }
-      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > 6000) continue;
+      if (JSON.stringify({ input, inputSchema, data, outputSchema }).length > cacheLimit) continue;
     } catch {
       continue;
     }
     latest.push({
       ...(entry.scope ? { scope: entry.scope } : {}),
+      ...(entry.requestedScope ? { requestedScope: entry.requestedScope } : {}),
       ...(entry.execution ? { execution: entry.execution } : {}),
       toolId: entry.name,
       version: entry.version as number,
@@ -276,7 +280,16 @@ export function createLangGraphOrchestrator(deps: {
     const remapLocal = planned.plan.localMeasure?.evidenceId.startsWith('P') &&
       !state.toolResults.length && priorToolResults.length === 1 && selectedPriorIds.length === 1 &&
       planned.plan.localMeasure.evidenceId === selectedPriorIds[0] && priorToolResults[0].execution;
+    const selectedCurrent = planned.plan.route === 'workspace' && planned.plan.operation === 'respond' &&
+      assessment?.status === 'sufficient' && state.toolResults.length > 0 &&
+      selectedIds.size > 0 && [...selectedIds].every(id => /^T[1-9]\d*$/.test(id) && Number(id.slice(1)) <= state.toolResults.length);
+    const selectedCurrentResults = selectedCurrent ? state.toolResults.filter((_, i) => selectedIds.has(`T${i + 1}`)) : priorToolResults;
+    const originalIds = selectedCurrent ? state.toolResults.map((_, i) => `T${i + 1}`).filter(id => selectedIds.has(id)) : !state.toolResults.length ? selectedPriorIds : [];
+    const remapIds = originalIds.length > 0 && originalIds.length === selectedCurrentResults.length && planned.plan.operation === 'respond';
     const effectivePlan = { ...planned.plan,
+      ...(remapIds ? { evidenceAssessment: { ...assessment!, evidenceIds: originalIds.map((_, i) => `T${i + 1}`) },
+        ...(planned.plan.localMeasure && originalIds.includes(planned.plan.localMeasure.evidenceId) ? { localMeasure: { ...planned.plan.localMeasure, evidenceId: `T${originalIds.indexOf(planned.plan.localMeasure.evidenceId) + 1}` } } : {}) } : {}),
+      ...(planned.plan.scopeResolution ? {} : state.plan?.scopeResolution ? { scopeResolution: state.plan.scopeResolution } : {}),
       ...(remapLocal ? { localMeasure: { ...planned.plan.localMeasure!, evidenceId: 'T1' },
         evidenceAssessment: { ...assessment!, evidenceIds: ['T1'] } } : {}),
       ...(planned.plan.resolvedRequest ? {} : state.plan?.resolvedRequest ? { resolvedRequest: state.plan.resolvedRequest } : {}) };
@@ -360,7 +373,7 @@ export function createLangGraphOrchestrator(deps: {
       ...planned, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.route,
       contextRelevant: finalPlan.contextRelevant,
       catalog,
-      toolResults: priorToolResults,
+      toolResults: selectedCurrentResults,
       planningAttempts: state.planningAttempts + 1, pendingSelections,
       terminationReason,
       attemptedToolCalls: priorAttempts,
@@ -456,7 +469,8 @@ export function createLangGraphOrchestrator(deps: {
         execution: evidence.execution, authorization: evidence.authorization, completeness: evidence.completeness,
         intentSatisfied: evidence.intentSatisfied, answerVerified: evidence.answerVerified, reason: evidence.reason });
     }
-    const toolResults = [...state.toolResults, result.result];
+    const toolResults = [...state.toolResults, { ...result.result,
+      ...(state.plan?.scopeResolution ? { requestedScope: state.plan.scopeResolution } : {}) }];
     const toolEvidence = cacheableToolEvidence(toolResults);
     const nextSelections = state.pendingSelections.slice(1);
     const doc = result.result.kind === 'documents' ? result.result.result as any : undefined;

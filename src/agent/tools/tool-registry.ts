@@ -1,3 +1,4 @@
+import type { SemanticScope } from '../semantic/scope-continuity.js';
 import { z } from 'zod';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { StructuredDataService } from '../../documents/structured-data.service.js';
@@ -46,6 +47,7 @@ export const builtinToolSchemas = {
 
 export type ToolCatalogEntry = { id: string; description: string; input: unknown; output?: unknown; version?: number; readOnly?: boolean; source?: string };
 export type CachedToolEvidence = {
+  requestedScope?: SemanticScope;
   execution?: ToolEvidenceResult['execution'];
   scope?: ToolEvidenceResult['scope'];
   toolId: string;
@@ -59,6 +61,7 @@ export type CachedToolEvidence = {
   capturedAt: string;
 };
 export type ToolEvidenceResult = {
+  requestedScope?: SemanticScope;
   name: string;
   result: unknown;
   kind?: 'documents' | 'structured' | 'tool';
